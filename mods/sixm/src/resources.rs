@@ -530,6 +530,30 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
     Ok(())
 }
 
+/// What Ctrl+V types: Windows sends it as this character.
+const CTRL_V: char = '\u{16}';
+
+/// What was typed for a script's box, with each Ctrl+V made the clipboard's
+/// text. The clipboard is read for that key and at no other time: a script
+/// has no way to ask for it.
+fn with_paste(typed: String, clipboard: impl Fn() -> Option<String>) -> String {
+    if !typed.contains(CTRL_V) {
+        return typed;
+    }
+    typed.replace(CTRL_V, &clipboard().unwrap_or_default())
+}
+
+#[test]
+fn ctrl_v_types_the_clipboard_and_nothing_else_reads_it() {
+    let unread = || -> Option<String> { panic!("the clipboard was read without Ctrl+V") };
+    assert_eq!(with_paste("hello\r".into(), unread), "hello\r");
+    assert_eq!(with_paste(String::new(), unread), "");
+    let clip = |text: &'static str| move || Some(text.to_owned());
+    assert_eq!(with_paste("a\u{16}b".into(), clip("é ok")), "aé okb", "in its place");
+    assert_eq!(with_paste("\u{16}\u{16}".into(), clip("x")), "xx", "twice");
+    assert_eq!(with_paste("a\u{16}".into(), || None), "a", "no text there");
+}
+
 /// `map.marks(list)`: this resource's marks on the map, a list of
 /// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
 /// also stand as the game's checkpoint beam). Nil or an empty list takes them
@@ -1819,6 +1843,7 @@ impl Runtime {
         } else if menu_text {
             crate::menu::typed(&typed);
         }
+        let typed = if resource_typing() { with_paste(typed, crate::ui::clipboard) } else { typed };
         self.shared.borrow_mut().feed_text(resource_typing(), &typed, wheel);
     }
 

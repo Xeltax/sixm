@@ -652,6 +652,12 @@ pub fn command(m: &Mod, what: Option<&str>, value: Option<&str>) -> Result<Strin
     }
 }
 
+/// The clipboard's text as one line, for a script's box (see
+/// `resources::with_paste`). None when it holds no text or is in use.
+pub(crate) fn clipboard() -> Option<String> {
+    mouse::clipboard()
+}
+
 /// Text from the clipboard as one line: up to its end (a zero), line breaks
 /// and tabs as spaces, nothing else that can't be seen.
 fn one_line(wide: &[u16]) -> String {

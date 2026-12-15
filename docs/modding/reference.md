@@ -175,7 +175,7 @@ Key and action presses are hidden by the console, menu, a capturing page or anot
 |---|---|---|---|
 | `input.capture` | `on` | Void. Claim/release game input blocking for this resource. | `input.capture(true)` |
 | `input.text` | `on` | Void. Claim/release typed text. | `input.text(false)` |
-| `input.typed` | none | Consumes buffered text once; empty string without a claim or during page capture. Enter `\r`, Backspace byte 8, Escape byte 27. | `input.typed()` |
+| `input.typed` | none | Consumes buffered text once; empty string without a claim or during page capture. Enter `\r`, Backspace byte 8, Escape byte 27. Ctrl+V gives the clipboard's text in its place, as one line of up to 512 UTF-16 units without control characters. A script can't read the clipboard in any other way. | `input.typed()` |
 | `input.has_key` | `key` | Boolean: recognised key name, not whether held. | `input.has_key("enter")` |
 | `input.pressed` | `key` | Boolean press edge; unknown key raises. Page keys also follow wheel during text entry. | `input.pressed("escape")` |
 | `input.down` | `key` | Boolean held; unknown key raises. | `input.down("shift")` |
