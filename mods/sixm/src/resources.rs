@@ -3060,7 +3060,7 @@ mod input_tests {
         let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
         let shared = Rc::new(RefCell::new(Shared::default()));
         map_marks(&vm, &shared, true).unwrap();
-        let other = crate::race::mark(5.0, 6.0, 7.0, "after", Some("Stop")).unwrap();
+        let other = crate::race::mark(5.0, 6.0, 7.0, "after", Some("Stop"), None).unwrap();
         shared
             .borrow_mut()
             .map_marks
