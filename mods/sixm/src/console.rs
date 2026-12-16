@@ -187,15 +187,24 @@ pub fn tick(m: &Mod) {
         c.run.take()
     };
     if let Some(l) = run
-        .map(|l| l.trim().trim_start_matches('/').to_owned())
-        .filter(|l| !l.is_empty())
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.trim_start_matches('/').is_empty())
     {
         run_line(m, &l);
     }
     draw(m);
 }
 
-/// Runs a sixm command (also `mod sixm console <line>` from outside).
+/// Whose a typed line is, and the line without its slash. As in the docs: with
+/// a slash it is the server's, as in the chat (a server's `/car` is not our
+/// `car`). Off a server there is only us.
+fn whose(line: &str, on_server: bool) -> (bool, &str) {
+    let bare = line.trim_start_matches('/');
+    (on_server && bare.len() < line.len(), bare)
+}
+
+/// Runs a sixm command, or a server's: one with a slash, and one that is none
+/// of ours (also `mod sixm console <line>` from outside).
 pub fn run_line(m: &Mod, l: &str) {
     {
         let mut c = console();
@@ -207,12 +216,18 @@ pub fn run_line(m: &Mod, l: &str) {
         }
     }
     line_from(m, "command", &format!("> {l}"), Tone::Accent);
-    if let Some(answer) = crate::street::local(l) {
+    if let Some(answer) = crate::street::local(l.trim_start_matches('/')) {
         line(m, &answer, Tone::Value);
         return;
     }
-    match crate::command(m, l) {
+    let on_server = crate::net::view().is_some();
+    let (servers, bare) = whose(l, on_server);
+    let name = bare.split_whitespace().next().unwrap_or_default();
+    let answer = if servers { Err(crate::unknown(name)) } else { crate::command(m, bare) };
+    match answer {
         Ok(answer) => line(m, &answer, Tone::Value),
+        // As typed in the chat: its answer comes where the server sends it.
+        Err(e) if on_server && e == crate::unknown(name) => crate::resources::execute_line(bare),
         Err(e) => line(m, &format!("error: {e}"), Tone::Warn),
     }
 }
@@ -298,8 +313,8 @@ fn draw_egui(m: &Mod) -> bool {
     for action in actions {
         match action {
             crate::ui::console::Action::Run(l) => {
-                let l = l.trim().trim_start_matches('/').to_owned();
-                if !l.is_empty() {
+                let l = l.trim().to_owned();
+                if !l.trim_start_matches('/').is_empty() {
                     run_line(m, &l);
                 }
             }
@@ -473,6 +488,13 @@ fn rows(pieces: &[(String, Tone)], width: usize) -> Vec<Vec<(u16, String, Tone)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slash_is_the_servers_and_off_a_server_there_is_only_us() {
+        assert_eq!(whose("/car comet", true), (true, "car comet"));
+        assert_eq!(whose("car comet", true), (false, "car comet"));
+        assert_eq!(whose("/connect 1.2.3.4", false), (false, "connect 1.2.3.4"));
+    }
 
     fn text(row: &[(u16, String, Tone)]) -> String {
         let mut s = String::new();
