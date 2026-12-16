@@ -988,20 +988,23 @@ fn weapon_hex(hash: u64) -> Option<String> {
     (hash != 0).then(|| format!("{hash:08x}"))
 }
 
-/// Bare hands, as the game names them: not a weapon one can give back.
+/// Bare hands, as the game names them: not a weapon one can take away.
 const UNARMED: u64 = 0x5595_784f;
 
-/// `weapon.remove`'s weapon: up to 8 hex digits, as `weapon.current` gives it.
+/// `weapon.remove`'s weapon: up to 8 hex digits, as `weapon.current` gives it
+/// (bare hands included: refused with a reason, not raised).
 fn weapon_hash(hex: &str) -> Option<u64> {
     let hash = (1..=8).contains(&hex.len()).then(|| u64::from_str_radix(hex, 16).ok())??;
-    (hash != 0 && hash != UNARMED && !hex.starts_with('+')).then_some(hash)
+    (hash != 0 && !hex.starts_with('+')).then_some(hash)
 }
 
 #[test]
 fn a_weapon_to_remove_is_a_hash_and_not_bare_hands() {
     assert_eq!(weapon_hash("362c337e"), Some(0x362c_337e));
     assert_eq!(weapon_hash("0208AC5F"), Some(0x0208_ac5f));
-    for bad in ["", "pistol", "5595784f", "0", "0x362c33", "+62c337e", "1362c337e", "-1"] {
+    // Bare hands, as `weapon.current` names them: a reason, not an error.
+    assert_eq!(weapon_hash("5595784f"), Some(UNARMED));
+    for bad in ["", "pistol", "0", "0x362c33", "+62c337e", "1362c337e", "-1"] {
         assert_eq!(weapon_hash(bad), None, "{bad:?}");
     }
 }
@@ -2987,10 +2990,21 @@ impl Runtime {
         vm.function("weapon", "remove", move |_, weapon: String| {
             let hash = weapon_hash(&weapon)
                 .ok_or_else(|| mlua::Error::runtime("weapon.remove: a weapon's hash, as weapon.current gives it"))?;
+            if hash == UNARMED {
+                return Ok((false, Some("bare hands")));
+            }
             if !crate::story::free(&mm) {
                 return Ok((false, Some("not in free roam")));
             }
             let Some(ped) = game::player_ped(&mm) else { return Ok((false, Some("no player"))) };
+            // Not seen in the game yet: a weapon taken from the dead or from
+            // a ped in a car (drawn for a drive-by). Refused until it is.
+            if crate::combat::dead() || crate::world::is_dead(&mm, ped) {
+                return Ok((false, Some("dead")));
+            }
+            if game::in_any_vehicle(&mm, ped) != Some(false) {
+                return Ok((false, Some("in car")));
+            }
             Ok(match crate::world::remove_weapon(&mm, ped, hash) {
                 Some(true) => (true, None),
                 Some(false) => (false, Some("the game would not take it")),
