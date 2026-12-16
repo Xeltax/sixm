@@ -221,6 +221,8 @@ struct Shared {
     /// What each other resource asked the map to show (`map.marks`), by
     /// resource name.
     map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
+    /// The ground markers each resource asked for (`marker.set`).
+    markers: crate::world_markers::Wanted,
     /// The organizers the race resource asked for (`race.organizers`).
     race_organizers: Vec<crate::race_organizers::Want>,
     /// The words of the game's interaction on each organizer
@@ -356,6 +358,7 @@ impl Shared {
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
         self.map_marks.remove(owner);
+        self.markers.release(owner);
         crate::combat::release_hold(owner);
         self.seat.forget(owner);
         self.fades.release(owner);
@@ -591,6 +594,183 @@ fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(
             sh.map_marks.insert(owner.clone(), marks);
         }
         Ok(true)
+    })
+}
+
+/// What `marker.set` has already read out of the strings a script passes it.
+/// A script calls it with the same few strings (an id, a kind, a colour) every
+/// frame, and Lua keeps one copy of each, so the same string seen again is
+/// found by its address, and reading its bytes (which costs the heap a small
+/// allocation each time) is skipped. A row holds its string, so the address
+/// cannot be given to another string meanwhile.
+struct Seen<T> {
+    rows: Vec<(mlua::String, T)>,
+    most: usize,
+    next: usize,
+}
+
+impl<T: Clone> Seen<T> {
+    fn new(most: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(most),
+            most,
+            next: 0,
+        }
+    }
+    fn find(&self, s: &mlua::String) -> Option<&T> {
+        let at = s.to_pointer();
+        self.rows
+            .iter()
+            .find(|(r, _)| r.to_pointer() == at)
+            .map(|(_, v)| v)
+    }
+    /// Keeps `s` and what it means; the oldest row goes when all are in use.
+    fn keep(&mut self, s: mlua::String, v: T) -> &T {
+        let at = if self.rows.len() < self.most {
+            self.rows.push((s, v));
+            self.rows.len() - 1
+        } else {
+            let at = self.next;
+            self.next = (self.next + 1) % self.most;
+            self.rows[at] = (s, v);
+            at
+        };
+        &self.rows[at].1
+    }
+}
+
+/// The marker ids a script has used, and the words (`kind`, `colour`).
+/// Each is borrowed only while no script runs: reading a table can run its
+/// `__index`, which may call `marker.set` again.
+struct MarkerWords {
+    ids: RefCell<Seen<crate::world_markers::Id>>,
+    kinds: RefCell<Seen<crate::world_markers::Shape>>,
+    colours: RefCell<Seen<crate::world_markers::Colour>>,
+}
+
+/// Runs `f` with the marker id a script gave: a text of 1 to 32 bytes or a
+/// whole number.
+fn with_marker_id<R>(
+    call: &str,
+    id: &Value,
+    seen: &RefCell<Seen<crate::world_markers::Id>>,
+    f: impl FnOnce(crate::world_markers::IdRef) -> mlua::Result<R>,
+) -> mlua::Result<R> {
+    use crate::world_markers::{ID_LEN, Id, IdRef, whole};
+    let bad = || {
+        mlua::Error::runtime(format!(
+            "{call}: id is a text of 1 to {ID_LEN} bytes or a whole number"
+        ))
+    };
+    match id {
+        Value::String(s) => {
+            let mut seen = seen.borrow_mut();
+            if let Some(id) = seen.find(s) {
+                return f(id.by_ref());
+            }
+            let text = s.to_str().map_err(|_| bad())?;
+            if text.is_empty() || text.len() > ID_LEN {
+                return Err(bad());
+            }
+            let id = Id::Name(text.as_ref().into());
+            drop(text);
+            f(seen.keep(s.clone(), id).by_ref())
+        }
+        Value::Integer(n) => f(IdRef::Num(*n as i64)),
+        Value::Number(n) => f(IdRef::Num(whole(*n).ok_or_else(bad)?)),
+        _ => Err(bad()),
+    }
+}
+
+/// A word from a script's table (`kind`, `colour`): absent is `none`, and
+/// anything but one of the words `parse` knows is refused.
+fn marker_word<T: Clone + Copy>(
+    t: &Table,
+    key: &str,
+    seen: &RefCell<Seen<T>>,
+    parse: fn(&str) -> Option<T>,
+    none: T,
+    words: &str,
+) -> mlua::Result<T> {
+    let bad = || mlua::Error::runtime(format!("marker.set: {key} is {words}"));
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(none),
+        Value::String(s) => {
+            if let Some(word) = seen.borrow().find(&s) {
+                return Ok(*word);
+            }
+            let word = s.to_str().ok().and_then(|w| parse(&w)).ok_or_else(bad)?;
+            Ok(*seen.borrow_mut().keep(s, word))
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// `marker.set(id, {x, y, z, kind?, colour?, scale?})` and `marker.clear(id)`:
+/// a ground marker this resource keeps at a place, drawn on this player's game
+/// only. `id` is a text or a whole number, this resource's own; `kind` is
+/// `"cylinder"` (the default) or `"chevron"`, `colour` one of `"red"` (the
+/// default), `"blue"`, `"green"`, `"yellow"` or `"white"`, `scale` from 0.1
+/// to 10 (default 1). Setting an id again with the same values does nothing,
+/// so a script may call it every frame. A marker stands only while the player
+/// is near, and not over the game's map or menus; it goes when the resource
+/// stops. `set` is true when the marker is kept, false when this build cannot
+/// draw them (nothing is kept), and raises for a bad argument or past 32 for
+/// this resource or 128 in all.
+fn ground_markers(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    use crate::world_markers::{Colour, PER_RESOURCE, Shape, Spec};
+    // The words this resource has used: at most its ids, and a few of each.
+    let words = Rc::new(MarkerWords {
+        ids: RefCell::new(Seen::new(PER_RESOURCE)),
+        kinds: RefCell::new(Seen::new(4)),
+        colours: RefCell::new(Seen::new(8)),
+    });
+    let (shared_set, owner, words_set) = (shared.clone(), vm.name().to_owned(), words.clone());
+    vm.function("marker", "set", move |_, (id, t): (Value, Table)| {
+        let num = |key: &str| -> mlua::Result<f64> {
+            t.get::<Option<f64>>(key)?
+                .ok_or_else(|| mlua::Error::runtime("marker.set: x, y and z are numbers"))
+        };
+        let at = [num("x")?, num("y")?, num("z")?];
+        let shape = marker_word(
+            &t,
+            "kind",
+            &words_set.kinds,
+            Shape::parse,
+            Shape::Cylinder,
+            "\"cylinder\", \"chevron\" or \"pink_cylinder\"",
+        )?;
+        let colour_key = if !matches!(t.get::<Value>("colour")?, Value::Nil) { "colour" } else { "color" };
+        let colour = marker_word(
+            &t,
+            colour_key,
+            &words_set.colours,
+            Colour::parse,
+            Colour::Red,
+            "a colour name (letters, digits and underscores)",
+        )?;
+        let scale = t.get::<Option<f64>>("scale")?.unwrap_or(1.0);
+        let rotation = [
+            t.get::<Option<f64>>("rx")?.unwrap_or(0.0),
+            t.get::<Option<f64>>("ry")?.unwrap_or(0.0),
+            t.get::<Option<f64>>("rz")?.unwrap_or(0.0),
+        ];
+        let alpha = t.get::<Option<f64>>("alpha")?.unwrap_or(1.0);
+        let spec = Spec::new(at, shape, colour, scale)
+            .and_then(|s| s.styling(rotation, alpha)).map_err(mlua::Error::runtime)?;
+        with_marker_id("marker.set", &id, &words_set.ids, |id| {
+            if !supported {
+                return Ok(false);
+            }
+            let kept = shared_set.borrow_mut().markers.set(&owner, id, spec);
+            kept.map(|_| true).map_err(mlua::Error::runtime)
+        })
+    })?;
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("marker", "clear", move |_, id: Value| {
+        with_marker_id("marker.clear", &id, &words.ids, |id| {
+            Ok(shared.borrow_mut().markers.clear(&owner, id))
+        })
     })
 }
 
@@ -899,6 +1079,8 @@ struct Runtime {
     race_marks: crate::race::RaceMarks,
     /// The game's blips and checkpoints for `map.marks`, all resources together.
     map_marks: crate::race::RaceMarks,
+    /// The game's ground markers for `marker.set`, all resources together.
+    markers: crate::world_markers::Markers,
     race_organizers: crate::race_organizers::Organizers,
     /// The game prompt shown for the race resource (handle, words), and how
     /// the focused organizer was last seen.
@@ -1191,6 +1373,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
             let mine = crate::race::merged(&s.map_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
+            rt.markers.step(m, &s.markers);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
         }
         {
@@ -1336,6 +1519,8 @@ pub fn stop_all(m: &Mod) {
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
+        rt.shared.borrow_mut().markers.release_all();
+        rt.markers.clear(m);
         rt.race_organizers.clear(m);
         rt.race_car.clear(m);
         rt.shared.borrow_mut().seat.clear();
@@ -1369,7 +1554,7 @@ pub fn unload(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.race_organizers.report(), rt.race_car.report()))
+    with_rt(|rt| format!("{} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.race_car.report()))
 }
 
 pub fn report() -> String {
@@ -1725,6 +1910,8 @@ impl Runtime {
         }
         // Its map marks go with it; the next tick takes them off the map.
         s.map_marks.remove(name);
+        // And its ground markers: the next tick takes them down.
+        s.markers.release(name);
         // So does its hold on the respawn: the normal respawn comes.
         crate::combat::release_hold(name);
         // And a seat it asked for that has not landed.
@@ -2477,6 +2664,7 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
+        ground_markers(vm, &self.shared, crate::script_markers::supported(m))?;
         health_calls(vm, m)?;
         ped_calls(vm, m)?;
 
@@ -3997,6 +4185,26 @@ mod input_tests {
     }
 
     #[test]
+    fn stopping_a_resource_lets_go_of_its_ground_markers() {
+        use super::{Running, Runtime};
+        use crate::world_markers::{Colour, IdRef, Shape, Spec};
+        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-markers-test").unwrap();
+        let mut rt = Runtime::default();
+        let spec = Spec::new([1.0, 2.0, 3.0], Shape::Cylinder, Colour::Red, 1.0).unwrap();
+        for name in ["marker-stop-shop", "marker-stop-garage"] {
+            let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+            rt.running.insert(name.into(), Running { vm, hash: "same".into() });
+            rt.shared.borrow_mut().markers.set(name, IdRef::Name("door"), spec).unwrap();
+        }
+        rt.stop(&m, "marker-stop-shop");
+        let s = rt.shared.borrow();
+        assert_eq!(s.markers.count("marker-stop-shop"), 0);
+        // Another resource's markers stay.
+        assert_eq!(s.markers.count("marker-stop-garage"), 1);
+        assert_eq!(s.markers.len(), 1);
+    }
+
+    #[test]
     fn map_marks_without_the_natives_keep_nothing() {
         let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
         let shared = Rc::new(RefCell::new(Shared::default()));
@@ -4007,6 +4215,287 @@ mod input_tests {
         )
         .unwrap();
         assert!(shared.borrow().map_marks.is_empty());
+    }
+
+    fn marker_vm(name: &str, shared: &Rc<RefCell<Shared>>, supported: bool) -> Vm {
+        let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+        super::ground_markers(&vm, shared, supported).unwrap();
+        vm
+    }
+
+    fn fails(vm: &Vm, code: &str) -> String {
+        vm.load("t", code).expect_err(code)
+    }
+
+    #[test]
+    fn markers_take_a_text_or_a_whole_number_as_an_id_per_resource() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (shop, job) = (
+            marker_vm("shop", &shared, true),
+            marker_vm("job", &shared, true),
+        );
+        for vm in [&shop, &job] {
+            vm.load(
+                "a",
+                r#"assert(marker.set("shop", {x=1, y=2, z=3}) == true)"#,
+            )
+            .unwrap();
+            vm.load("b", "assert(marker.set(7, {x=1, y=2, z=3}))")
+                .unwrap();
+            vm.load("c", "assert(marker.set(7.0, {x=1, y=2, z=3}))")
+                .unwrap();
+        }
+        // Two resources use "shop" and 7 without meeting: 2 ids each.
+        let s = shared.borrow();
+        assert_eq!(
+            (
+                s.markers.len(),
+                s.markers.count("shop"),
+                s.markers.count("job")
+            ),
+            (4, 2, 2)
+        );
+        drop(s);
+        shop.load(
+            "d",
+            r#"assert(marker.clear("shop") == true and marker.clear("shop") == false)"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                shared.borrow().markers.count("shop"),
+                shared.borrow().markers.count("job")
+            ),
+            (1, 2)
+        );
+    }
+
+    #[test]
+    fn a_bad_marker_id_or_value_raises_and_keeps_nothing() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, true);
+        let long = "x".repeat(33);
+        for id in [
+            "\"\"",
+            &format!("\"{long}\""),
+            "1.5",
+            "0/0",
+            "true",
+            "{}",
+            "nil",
+            "1e300",
+        ] {
+            let e = fails(&vm, &format!("marker.set({id}, {{x=1, y=2, z=3}})"));
+            assert!(
+                e.contains("marker.set: id is a text of 1 to 32 bytes or a whole number"),
+                "{id}: {e}"
+            );
+            let e = fails(&vm, &format!("marker.clear({id})"));
+            assert!(e.contains("marker.clear: id is a text"), "{id}: {e}");
+        }
+        for (t, want) in [
+            ("{y=2, z=3}", "x, y and z are numbers"),
+            ("{x=1, y=2, z='a'}", "expected number"),
+            ("{x=0/0, y=2, z=3}", "within"),
+            ("{x=1e9, y=2, z=3}", "within"),
+            ("{x=1, y=2, z=3, kind='ring'}", "kind is"),
+            ("{x=1, y=2, z=3, kind=1}", "kind is"),
+            ("{x=1, y=2, z=3, colour='bad colour!'}", "colour is"),
+            ("{x=1, y=2, z=3, colour=true}", "colour is"),
+            ("{x=1, y=2, z=3, scale=0}", "scale is a number"),
+            ("{x=1, y=2, z=3, scale=11}", "scale is a number"),
+            ("{x=1, y=2, z=3, scale='big'}", "expected number"),
+        ] {
+            let e = fails(&vm, &format!("marker.set('a', {t})"));
+            assert!(e.contains(want), "{t}: {e}");
+        }
+        assert!(
+            vm.load("t", "marker.set('a')").is_err(),
+            "a table is needed"
+        );
+        assert_eq!(shared.borrow().markers.len(), 0);
+    }
+
+    #[test]
+    fn marker_kinds_and_colours_are_the_checked_words() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, true);
+        vm.load(
+            "t",
+            r#"
+            for _, k in {"cylinder", "chevron"} do
+                for _, c in {"red", "blue", "green", "yellow", "white"} do
+                    assert(marker.set(k .. c, {x=1, y=2, z=3, kind=k, colour=c, scale=2}))
+                end
+            end
+            assert(marker.set("plain", {x=1, y=2, z=3}))
+            "#,
+        )
+        .unwrap();
+        assert_eq!(shared.borrow().markers.len(), 11);
+    }
+
+    #[test]
+    fn marker_limits_raise_at_the_33rd_for_a_resource_and_the_129th_in_all() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, true);
+        vm.load(
+            "t",
+            "for i = 1, 32 do assert(marker.set(i, {x=i, y=0, z=0})) end",
+        )
+        .unwrap();
+        let e = fails(&vm, "marker.set(33, {x=1, y=0, z=0})");
+        assert!(e.contains("at most 32 markers per resource"), "{e}");
+        vm.load("t", "assert(marker.set(1, {x=9, y=0, z=0}))")
+            .expect("a set one still changes");
+        for r in ["a", "b", "c"] {
+            marker_vm(r, &shared, true)
+                .load(
+                    "t",
+                    "for i = 1, 32 do assert(marker.set(i, {x=i, y=0, z=0})) end",
+                )
+                .unwrap();
+        }
+        assert_eq!(shared.borrow().markers.len(), 128);
+        let e = fails(
+            &marker_vm("d", &shared, true),
+            "marker.set('x', {x=1, y=0, z=0})",
+        );
+        assert!(e.contains("at most 128 markers in all"), "{e}");
+    }
+
+    #[test]
+    fn without_the_natives_markers_return_false_and_keep_nothing() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, false);
+        vm.load("t", "assert(marker.set('a', {x=1, y=2, z=3}) == false)")
+            .unwrap();
+        assert!(
+            vm.load("t", "marker.set('a', {x=1, y=2, z='no'})").is_err(),
+            "still checked"
+        );
+        assert_eq!(shared.borrow().markers.len(), 0);
+    }
+
+    #[test]
+    fn a_failed_start_takes_its_ground_markers_off_and_leaves_the_others() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (taxi, bus) = (
+            marker_vm("taxi", &shared, true),
+            marker_vm("bus", &shared, true),
+        );
+        bus.load("t", "assert(marker.set('stop', {x=1, y=2, z=3}))")
+            .unwrap();
+        taxi.load("first", "assert(marker.set('fare', {x=1, y=2, z=3}))")
+            .unwrap();
+        assert!(taxi.load("second", "error('bad')").is_err());
+        assert_eq!(shared.borrow().markers.count("taxi"), 1);
+        shared.borrow_mut().release_failed_start("taxi");
+        let s = shared.borrow();
+        assert_eq!((s.markers.count("taxi"), s.markers.count("bus")), (0, 1));
+    }
+
+    #[test]
+    fn a_changed_word_or_a_new_id_is_read_again_however_many_strings_went_before() {
+        use crate::world_markers::{Colour, IdRef, Shape};
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, true);
+        vm.load(
+            "t",
+            r#"
+            marker.set("a", {x=1, y=2, z=3, kind="chevron", colour="blue"})
+            -- Far more ids and words than the memory of strings holds.
+            for i = 1, 200 do
+                local id = "n" .. i
+                marker.set(id, {x=i, y=0, z=0, kind="chevron", colour="yellow"})
+                marker.clear(id)
+            end
+            marker.set("a", {x=1, y=2, z=3, kind="cylinder", colour="white"})
+            marker.set("b", {x=1, y=2, z=3, kind="chevron", colour="green"})
+            "#,
+        )
+        .unwrap();
+        let s = shared.borrow();
+        let (a, b) = (
+            s.markers.spec("shop", IdRef::Name("a")),
+            s.markers.spec("shop", IdRef::Name("b")),
+        );
+        assert_eq!(
+            a.map(|a| (a.shape, a.colour)),
+            Some((Shape::Cylinder, Colour::White))
+        );
+        assert_eq!(
+            b.map(|b| (b.shape, b.colour)),
+            Some((Shape::Chevron, Colour::Green))
+        );
+        assert_eq!(s.markers.len(), 2);
+    }
+
+    #[test]
+    fn a_table_that_calls_marker_set_while_it_is_read_does_no_harm() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, true);
+        vm.load(
+            "t",
+            r#"
+            local spot = setmetatable({x = 1, y = 2, z = 3}, {__index = function(_, key)
+                if key == "kind" then marker.set("inner", {x = 4, y = 5, z = 6, kind = "chevron"}) end
+                if key == "colour" then marker.clear("inner") marker.set(7, {x = 7, y = 7, z = 7}) end
+            end})
+            for _ = 1, 3 do
+                assert(marker.set("outer", spot))
+            end
+            "#,
+        )
+        .unwrap();
+        let s = shared.borrow();
+        assert_eq!(s.markers.len(), 2, "outer and 7");
+    }
+
+    #[test]
+    fn a_word_that_was_refused_is_refused_again() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, true);
+        for _ in 0..3 {
+            let e = fails(&vm, "marker.set('a', {x=1, y=2, z=3, colour='bad colour!'})");
+            assert!(e.contains("colour is"), "{e}");
+            let e = fails(&vm, "marker.set('', {x=1, y=2, z=3})");
+            assert!(e.contains("id is a text"), "{e}");
+        }
+        assert_eq!(shared.borrow().markers.len(), 0);
+    }
+
+    #[test]
+    fn a_script_calling_marker_set_every_frame_keeps_no_memory() {
+        use mlua::Function;
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = marker_vm("shop", &shared, true);
+        // As a script calls it: from Lua, the same table and ids every time.
+        vm.load(
+            "t",
+            r#"
+            local spot = {x = 1.5, y = 2.5, z = 3.5, kind = "chevron", colour = "blue", scale = 2}
+            function marker.every_frame(n)
+                for _ = 1, n do
+                    marker.set("door", spot)
+                    marker.set(7, spot)
+                end
+            end
+            "#,
+        )
+        .unwrap();
+        let run: Function = vm.api("marker").get("every_frame").unwrap();
+        let lua = vm.lua();
+        run.call::<()>(2).unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        let before = lua.used_memory();
+        run.call::<()>(50_000).unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        let grown = lua.used_memory().saturating_sub(before);
+        assert!(grown < 4096, "100000 calls left {grown} bytes behind");
+        assert_eq!(shared.borrow().markers.len(), 2);
     }
 
     #[test]

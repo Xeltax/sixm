@@ -164,6 +164,7 @@ mod list_menu;
 mod game_interaction;
 mod game_prompt;
 mod script_markers;
+mod world_markers;
 mod sky_cam;
 mod killer_cam;
 mod fx_trace;

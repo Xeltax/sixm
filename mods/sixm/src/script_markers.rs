@@ -99,6 +99,10 @@ impl Desc {
         d.vec4(kind.position_at, [at.x, at.y, at.z, 0.0]);
         d
     }
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
     fn fits(&self, at: usize, len: usize) -> bool {
         at >= 8 && at + len <= SIZE
     }
