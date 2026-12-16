@@ -6,7 +6,8 @@
 //! start, the connection ends) or the look ends (death, a model change), the
 //! before look is put back and what was put on is taken off again. Nothing is
 //! taken off before every one of the before items is on, so the player is
-//! never left bare, and only items this module put on are ever taken off.
+//! never left bare, and only items this module put on are ever taken off. A
+//! before look without items (a borrowed model reads none) takes nothing off.
 //!
 //! The work is done one pass a second, through the one paced outfit queue as
 //! `Script` entries (see `outfit_queue.rs`). The game is reached through
@@ -507,6 +508,14 @@ impl Own {
             || r.checked
                 .is_some_and(|at| now.saturating_duration_since(at) < PASS)
         {
+            return;
+        }
+        if s.before.items.is_empty() {
+            // Nothing could be read before the first dress (a borrowed model reads
+            // no items): taking these off would leave the player bare.
+            g.drop_queued(ped);
+            g.say("ev=outfit_own_restore items=0 kept=1".into());
+            self.session = None;
             return;
         }
         r.checked = Some(now);
@@ -1154,6 +1163,23 @@ mod tests {
         g.dead = false;
         run(&mut own, &mut g, |o, _| !o.busy());
         assert!(back_to_before(&g));
+    }
+
+    #[test]
+    fn a_player_whose_own_clothes_could_not_be_read_is_not_left_bare() {
+        let mut g = Fake::new();
+        g.worn.clear(); // a borrowed model: the game lists nothing it wears
+        let mut own = Own::default();
+        dressed(&mut own, &mut g, "shop", &[UNIFORM, BADGE]);
+        g.dead = true;
+        own.tick(&mut g);
+        g.dead = false;
+        g.wait(3_000);
+        run(&mut own, &mut g, |o, _| !o.busy());
+        assert!(!g.ops.iter().any(|o| matches!(o, Op::TakeOff(..))), "{:?}", g.ops);
+        // Its script dresses them again as before.
+        own.ask(&mut g, "shop", look(&[UNIFORM])).unwrap();
+        run(&mut own, &mut g, |o, _| o.done() == (1, 1));
     }
 
     #[test]
