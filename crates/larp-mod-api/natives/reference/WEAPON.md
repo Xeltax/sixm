@@ -55,7 +55,7 @@
 | CD94608B80152C74 | GET_PED_AMMO_TYPE_FROM_WEAPON | int GET_PED_AMMO_TYPE_FROM_WEAPON(Entity p0, int p1) | db | title+0x4a84fb0 |
 | 4507AB24F1A1BD0E |  | slots `q q q` -> `-` |  | title+0x4a85010 |
 | D1850149DD0BAE01 |  | slots `q q q` -> `q` |  | title+0x4a85090 |
-| A71ADD9A96D61DDE | GET_PED_WEAPON_GUID_AT_ATTACH_POINT | bool GET_PED_WEAPON_GUID_AT_ATTACH_POINT(Entity p0, Any p1, int p2, int p3) | db | title+0x4a853e0 |
+| A71ADD9A96D61DDE | GET_PED_WEAPON_GUID_AT_ATTACH_POINT | bool GET_PED_WEAPON_GUID_AT_ATTACH_POINT(Entity p0, Any p1, int p2, int p3) | ours | Live 2026-12-16 on the own ped: (ped, &guid, place, 0) writes the item's guid, two words seen. The drawn weapon was at place 0, a stowed rifle at 9; 2 and 3 held other items. GET_CURRENT_PED_WEAPON takes the same places. |
 | 12BD107A5DF6EB7D |  | slots `q q q` -> `q` |  | title+0x4a85480 |
 | FE34BDA9FCF6B6B6 |  | slots `v i` -> `v` |  | title+0x4a85500 |
 | 996762451A138FFA |  | slots `i f q q` -> `q` |  | title+0x4a85570 |
@@ -176,7 +176,7 @@
 | A8BD90BA1AD47A73 |  | slots `v` -> `-` |  | title+0x4a8d000 |
 | 8FED2AE3D1F94C3E |  | slots `i` -> `-` |  | title+0x4a8d060 |
 | F5297C699B69D355 |  | slots `v` -> `-` |  | title+0x4a8d0b0 |
-| 6E7EEB7AAE3C48EA | _REMOVE_WEAPON_FROM_PED_BY_GUID | int _REMOVE_WEAPON_FROM_PED_BY_GUID(Entity p0, Any p1, int p2) | db | title+0x4a8d3d0 |
+| 6E7EEB7AAE3C48EA | _REMOVE_WEAPON_FROM_PED_BY_GUID | int _REMOVE_WEAPON_FROM_PED_BY_GUID(Entity p0, Any p1, int p2) | ours | Live 2026-12-16 on the own ped: (ped, &guid, 0) takes a drawn or a stowed weapon away; HAS_PED_GOT_WEAPON then says no. Still found in the same tick, gone a second later. The int returned (983040, 1310720) is not understood. |
 | 097C22FBD51D88D4 |  | slots `v i` -> `q` |  | title+0x4a8d440 |
 | 6F96CA1470CDD36D |  | slots `v q` -> `q` |  | title+0x4a8d4a0 |
 | 0FD5071A3B9FCF98 |  | slots `v` -> `-` |  | title+0x4a8d510 |

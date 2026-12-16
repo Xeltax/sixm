@@ -1016,6 +1016,41 @@ pub fn weapon(m: &Mod, ped: Guid) -> u64 {
     m.call(n::_GET_PED_CURRENT_HELD_WEAPON, &Args::new().guid(ped)).map_or(0, |r| u64::from(r.uint()))
 }
 
+/// The places a ped carries a weapon that are looked at. A drawn one was at
+/// 0 and a stowed rifle at 9 (live 2026-12-16); none was seen past that.
+const CARRIED_AT: std::ops::Range<i32> = 0..25;
+
+/// Where `weapon` is carried, given what each place holds.
+fn carried_at(weapon: u64, holds: impl Fn(i32) -> Option<u64>) -> Option<i32> {
+    CARRIED_AT.into_iter().find(|&at| holds(at) == Some(weapon))
+}
+
+#[test]
+fn a_weapon_is_found_in_the_hand_or_stowed() {
+    let holds = |at| match at { 0 => Some(0x29e4_8687), 2 => Some(0x6370_1876), 9 => Some(0x13a8_dc79), _ => None };
+    assert_eq!(carried_at(0x29e4_8687, holds), Some(0));
+    assert_eq!(carried_at(0x13a8_dc79, holds), Some(9));
+    assert_eq!(carried_at(0x362c_337e, holds), None);
+}
+
+/// Takes `weapon` from `ped`, in the hand or stowed. None: it carries none
+/// that could be found; false: the game would not say which one it is.
+/// `_REMOVE_WEAPON_FROM_PED_BY_GUID(ped, &guid, 0)`, checked live.
+pub fn remove_weapon(m: &Mod, ped: Guid, weapon: u64) -> Option<bool> {
+    let at = carried_at(weapon, |at| {
+        let mut hash = 0u64;
+        m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false))
+            .is_some_and(|r| r.bool())
+            .then_some(hash & 0xffff_ffff)
+    })?;
+    // The item's guid: two words were seen written, room is left for more.
+    let mut guid = [0u64; 8];
+    let known = m
+        .call(n::GET_PED_WEAPON_GUID_AT_ATTACH_POINT, &Args::new().guid(ped).ptr(guid.as_mut_ptr()).int(at).int(0))
+        .is_some_and(|r| r.bool());
+    Some(known && m.call(n::_REMOVE_WEAPON_FROM_PED_BY_GUID, &Args::new().guid(ped).ptr(guid.as_mut_ptr()).int(0)).is_some())
+}
+
 /// Puts `weapon` in `ped`'s hand; false while the ped does not have it yet,
 /// having asked for it (it arrives some frames later: call again). Checked live.
 pub fn set_weapon(m: &Mod, ped: Guid, weapon: u64) -> bool {

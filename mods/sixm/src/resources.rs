@@ -694,6 +694,24 @@ fn weapon_hex(hash: u64) -> Option<String> {
     (hash != 0).then(|| format!("{hash:08x}"))
 }
 
+/// Bare hands, as the game names them: not a weapon one can give back.
+const UNARMED: u64 = 0x5595_784f;
+
+/// `weapon.remove`'s weapon: up to 8 hex digits, as `weapon.current` gives it.
+fn weapon_hash(hex: &str) -> Option<u64> {
+    let hash = (1..=8).contains(&hex.len()).then(|| u64::from_str_radix(hex, 16).ok())??;
+    (hash != 0 && hash != UNARMED && !hex.starts_with('+')).then_some(hash)
+}
+
+#[test]
+fn a_weapon_to_remove_is_a_hash_and_not_bare_hands() {
+    assert_eq!(weapon_hash("362c337e"), Some(0x362c_337e));
+    assert_eq!(weapon_hash("0208AC5F"), Some(0x0208_ac5f));
+    for bad in ["", "pistol", "5595784f", "0", "0x362c33", "+62c337e", "1362c337e", "-1"] {
+        assert_eq!(weapon_hash(bad), None, "{bad:?}");
+    }
+}
+
 /// `input.hide_pad`'s button names: GameInput's gamepad bits (v0). Menu and
 /// view are left out: the game's own pause menu stays reachable.
 fn pad_button(name: &str) -> Option<u32> {
@@ -2605,6 +2623,21 @@ impl Runtime {
         let mm = m.clone();
         vm.function("weapon", "current", move |_, ()| {
             Ok(game::player_ped(&mm).and_then(|ped| weapon_hex(crate::world::weapon(&mm, ped))))
+        })?;
+        // Takes a weapon from this player only: true, or false and why.
+        let mm = m.clone();
+        vm.function("weapon", "remove", move |_, weapon: String| {
+            let hash = weapon_hash(&weapon)
+                .ok_or_else(|| mlua::Error::runtime("weapon.remove: a weapon's hash, as weapon.current gives it"))?;
+            if !crate::story::free(&mm) {
+                return Ok((false, Some("not in free roam")));
+            }
+            let Some(ped) = game::player_ped(&mm) else { return Ok((false, Some("no player"))) };
+            Ok(match crate::world::remove_weapon(&mm, ped, hash) {
+                Some(true) => (true, None),
+                Some(false) => (false, Some("the game would not take it")),
+                None => (false, Some("not carried")),
+            })
         })?;
         anim_api(vm)?;
         car_api(vm, m)?;

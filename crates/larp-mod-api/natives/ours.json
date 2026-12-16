@@ -1314,6 +1314,54 @@
    "comment": "Not live-tested: IDA only (argument slots from tools/natives/sigs.py). title+0x4A87E00. Unnamed in the database. Reaches the same core as the weapon-collection native and returns the weapon. Slots: ped guid (q q), weapon hash (i, 32-bit, see _GET_DEFAULT_UNARMED_WEAPON_HASH), ammo (i), u64, int. Live 2026-12-08: with GTA V's pistol hash (0x1B06D571) it returned 0x2837B0008 but HAS_PED_GOT_WEAPON stayed false (that hash may not be a weapon here; HAS_PED_GOT_WEAPON is true for the unarmed hash 0x5595784F). Later the same night: also fails with real weapon hashes from the weapon table, on an NPC and on the player. Use _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR instead."
   },
   {
+   "name": "GET_PED_WEAPON_GUID_AT_ATTACH_POINT",
+   "hash": "0xa71add9a96d61dde",
+   "return_type": "bool",
+   "params": [
+    {
+     "type": "Entity",
+     "name": "p0"
+    },
+    {
+     "type": "Any",
+     "name": "p1"
+    },
+    {
+     "type": "int",
+     "name": "p2"
+    },
+    {
+     "type": "int",
+     "name": "p3"
+    }
+   ],
+   "refines": true,
+   "tested": true,
+   "comment": "Live 2026-12-16 on the own ped: (ped, &guid, place, 0) writes the item's guid, two words seen. The drawn weapon was at place 0, a stowed rifle at 9; 2 and 3 held other items. GET_CURRENT_PED_WEAPON takes the same places."
+  },
+  {
+   "name": "_REMOVE_WEAPON_FROM_PED_BY_GUID",
+   "hash": "0x6e7eeb7aae3c48ea",
+   "return_type": "int",
+   "params": [
+    {
+     "type": "Entity",
+     "name": "p0"
+    },
+    {
+     "type": "Any",
+     "name": "p1"
+    },
+    {
+     "type": "int",
+     "name": "p2"
+    }
+   ],
+   "refines": true,
+   "tested": true,
+   "comment": "Live 2026-12-16 on the own ped: (ped, &guid, 0) takes a drawn or a stowed weapon away; HAS_PED_GOT_WEAPON then says no. Still found in the same tick, gone a second later. The int returned (983040, 1310720) is not understood."
+  },
+  {
    "name": "GET_CURRENT_PED_WEAPON",
    "hash": "0x465fe2abc5781bb4",
    "return_type": "bool",
