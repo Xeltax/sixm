@@ -23,8 +23,6 @@ pub(crate) fn people_short() -> bool { drawable_health::people_short() }
 pub(super) fn movement_sample() -> Result<String, String> { drawable_health::movement_sample() }
 pub(super) fn drawable_sample() -> Result<String, String> { drawable_health::sample() }
 
-/// The title's image: the same name for every copy of this build.
-const IMAGE: &[u8] = b"larp-image-b99f876b74d4a77f.dll\0";
 /// `mov rax,[rdi+10h]; mov r12,0FFFFFFFF00000000h; cmp byte [rax+28h],0; js`
 const AT: usize = 0x1EC_8C2F;
 const EXPECT: [u8; 20] = [0x48, 0x8B, 0x47, 0x10, 0x49, 0xBC, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x78, 0x28, 0x00, 0x0F, 0x88];
@@ -64,7 +62,6 @@ const COMMIT_RESERVE: u32 = 0x3000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetModuleHandleA(name: *const u8) -> usize;
     fn Sleep(ms: u32);
     fn VirtualAlloc(at: *const c_void, len: usize, kind: u32, protect: u32) -> *mut u8;
     fn VirtualProtect(at: *const u8, len: usize, protect: u32, old: *mut u32) -> i32;
@@ -80,11 +77,11 @@ pub(crate) fn jump(to: usize) -> [u8; 14] {
 }
 
 pub fn apply(m: &Mod) {
-    // SAFETY: a lookup of a loaded module by a NUL-terminated name.
-    let base = unsafe { GetModuleHandleA(IMAGE.as_ptr()) };
-    if base == 0 {
+    // Whatever its loader calls the image: each guard goes only over the
+    // exact bytes it expects.
+    let Some(base) = crate::pool::title_if_there() else {
         return m.log("crashfix: another build of the title; no guards");
-    }
+    };
     let mut entry = vec![
         0x49, 0xBC, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r12, 0FFFFFFFF00000000h
         0x48, 0x8B, 0x47, 0x10, // mov rax, [rdi+10h]
