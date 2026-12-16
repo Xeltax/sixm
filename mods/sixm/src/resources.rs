@@ -3268,6 +3268,14 @@ impl Runtime {
             let held = crate::world::weapon(&mm, ped);
             Ok(held != 0 && crate::world::fill_ammo(&mm, ped, held as u32, amount))
         })?;
+        let mm = m.clone();
+        vm.function("ammo", "count", move |_, ()| {
+            let ammo = game::player_ped(&mm).and_then(|ped| {
+                let held = crate::world::weapon(&mm, ped);
+                (held != 0).then(|| crate::world::ammo_of(&mm, ped, held as u32))?
+            });
+            Ok(ammo.map_or((None, None), |(count, most)| (Some(count), most)))
+        })?;
 
         // What this player holds. Read from the game each call; nothing is kept.
         let mm = m.clone();

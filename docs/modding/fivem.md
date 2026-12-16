@@ -64,6 +64,7 @@ nothing: use a page or a notice.
 | `RemoveWeaponFromPed(PlayerPedId(), weapon)` | `weapon.remove(hash)` in the game, for your own player, on foot |
 | `SetPlayerModel` | `skin.set(model)` in the game |
 | `SetPedAmmo`, `AddAmmoToPed` | `ammo.fill(amount)` in the game, for the weapon in the player's hands |
+| `GetAmmoInPedWeapon` | `ammo.count()` in the game, for the weapon in the player's hands |
 | `SetPlayerRoutingBucket` | `set_zone(player, n)` on the server |
 | `weaponDamageEvent` + `CancelEvent` | `on("impact", ...)` and return `false` |
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |

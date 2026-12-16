@@ -35,6 +35,9 @@ struct Game {
     at: [f32; 3],
     /// Degrees, rolled onto its side or roof when past 60.
     roll: f32,
+    /// The ammo type of any weapon (0: it takes none), how much the player
+    /// has, and the most they may carry (0: the game doesn't say).
+    ammo: (u32, i32, i32),
 }
 impl Default for Game {
     fn default() -> Self {
@@ -51,6 +54,7 @@ impl Default for Game {
             speed: 0.0,
             at: [100.0, 200.0, 30.0],
             roll: 0.0,
+            ammo: (0, 0, 0),
         }
     }
 }
@@ -92,6 +96,11 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             n::GET_VEHICLE_BODY_HEALTH => out[0] = g.body.to_bits().into(),
             n::IS_VEHICLE_WINDOW_INTACT => out[0] = (!g.broken_windows.contains(&args[2])).into(),
             n::_IS_VEHICLE_DOOR_BROKEN => out[0] = g.broken_doors.contains(&args[2]).into(),
+            n::GET_PED_AMMO_TYPE_FROM_WEAPON => out[0] = g.ammo.0.into(),
+            n::GET_PED_AMMO_BY_TYPE if args[2] as u32 == g.ammo.0 => out[0] = g.ammo.1 as u32 as u64,
+            // SAFETY: the caller passes a place for one whole number.
+            n::GET_MAX_AMMO => unsafe { *(args[2] as *mut i32) = g.ammo.2 },
+            n::SET_PED_AMMO_BY_TYPE => g.ammo.1 = g.ammo.1.max((args[3] as u32 as i32).min(g.ammo.2)),
             n::SET_VEHICLE_FIXED => g.changes.push(hash),
             n::SET_VEHICLE_ON_GROUND_PROPERLY => {
                 g.changes.push(hash);
@@ -487,4 +496,24 @@ fn the_street_is_cleared_only_in_free_roam_and_within_a_sane_circle() {
         assert!(vm.load("bad", &format!("car.clear_street({bad})")).is_err(), "{bad}");
     }
     assert!(changes().is_empty());
+}
+
+#[test]
+fn ammo_is_counted_for_a_weapon_that_takes_some() {
+    use crate::world::{ammo_of, fill_ammo};
+    let (_vm, _shared, m) = script("armoury");
+    let me = Guid { low: ME[0], high: ME[1] };
+    let has = |ammo| GAME.with_borrow_mut(|g| g.ammo = ammo);
+    assert_eq!(ammo_of(&m, me, 7), None, "a knife, or a weapon they don't carry");
+    has((9, 0, 80));
+    assert_eq!(ammo_of(&m, me, 7), Some((0, Some(80))), "an empty gun is not a knife");
+    has((9, 76, 80));
+    assert_eq!(ammo_of(&m, me, 7), Some((76, Some(80))));
+    has((9, 76, 0));
+    assert_eq!(ammo_of(&m, me, 7), Some((76, None)));
+    // Filling goes by the same numbers: up, never down.
+    has((9, 76, 80));
+    assert!(!fill_ammo(&m, me, 7, Some(30)));
+    assert!(fill_ammo(&m, me, 7, None));
+    assert_eq!(ammo_of(&m, me, 7), Some((80, Some(80))));
 }
