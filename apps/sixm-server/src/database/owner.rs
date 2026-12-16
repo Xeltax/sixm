@@ -305,7 +305,7 @@ impl Job {
         i: usize,
         root: &Path,
         cfg: &Settings,
-        pool: &mut BTreeMap<String, (Instant, Connection)>,
+        pool: &mut store::Pool,
         bad: &mut std::collections::HashSet<String>,
         imports: &mut Imports,
         gates: &maintenance::Gates,

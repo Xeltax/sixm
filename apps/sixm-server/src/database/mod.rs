@@ -26,6 +26,7 @@ mod owner;
 mod dump;
 mod dump_ddl;
 mod maintenance;
+mod store;
 use typed::Cell;
 use typed::Declared;
 include!("settings.rs");
