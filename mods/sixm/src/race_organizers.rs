@@ -48,6 +48,11 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 const FOUND_WITHIN: f32 = 1.5;
 /// Left free this long once found, to settle on the ground, then held.
 const SETTLE: Duration = Duration::from_millis(1500);
+/// How far someone made to measure may be from their spot before they are
+/// put back: a camera is on them.
+const OFF_BY: f32 = 0.02;
+/// Whether a ped looks at what goes on around it: (ped, on). Tried live.
+const AMBIENT_LOOKS: u64 = 0xED71_1D80_4A7D_349C;
 /// How long before an interaction the game would not make is tried again.
 const RETRY_PROMPT: Duration = Duration::from_secs(2);
 
@@ -402,6 +407,9 @@ impl Organizers {
                     if !held && since.elapsed() >= SETTLE {
                         hold(m, ped, o.want.heading);
                     }
+                    if !held && o.want.look.is_some() {
+                        keep_in_place(m, ped, o.want.at);
+                    }
                     if std::mem::take(&mut o.turn) {
                         let _ = world::set_heading(m, ped, o.want.heading);
                     }
@@ -410,6 +418,11 @@ impl Organizers {
                 State::Away if gap <= NEAR && !asking => match ask(m, &o.want) {
                     Ask::Asked(before) => {
                         asking = true;
+                        // The two would push each other off the spot.
+                        if let Some((old, _)) = o.before {
+                            let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(old).bool(false).bool(false));
+                            let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(old).bool(true));
+                        }
                         State::Asked { before, since: Instant::now() }
                     }
                     Ask::Loading => State::Away,
@@ -432,6 +445,7 @@ impl Organizers {
                         settle(m, ped, o.want.heading);
                         if let Some(look) = o.want.look {
                             crate::tailor::worn_by(look, ped);
+                            look_ahead(m, ped);
                         }
                         if let Some((old, found)) = o.before.take() {
                             leaving.push(Orphan::Found { ped: old, found, touched: true });
@@ -1231,6 +1245,22 @@ fn hold(m: &Mod, ped: Guid, heading: f32) {
     let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(true));
 }
 
+/// While they come down on their feet: over their spot, where whoever took
+/// their place, or they themselves shifting their weight, would move them.
+fn keep_in_place(m: &Mod, ped: Guid, at: [f32; 3]) {
+    if let Some(c) = game::coords(m, ped)
+        && ((c.x - at[0]).powi(2) + (c.y - at[1]).powi(2)).sqrt() > OFF_BY
+    {
+        let _ = world::set_coords_no_offset(m, ped, Vector3::new(at[0], at[1], c.z));
+    }
+}
+
+/// Someone shown for their face looks straight ahead, not at passers-by.
+fn look_ahead(m: &Mod, ped: Guid) {
+    let _ = m.call(AMBIENT_LOOKS, &Args::new().guid(ped).bool(false));
+    let _ = m.call(n::TASK_CLEAR_LOOK_AT, &Args::new().guid(ped));
+}
+
 fn show(m: &Mod, ped: Guid, on: bool) {
     let _ = m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(on).bool(false));
 }
@@ -1241,6 +1271,7 @@ fn let_go(m: &Mod, ped: Guid) {
         return;
     }
     show(m, ped, true);
+    let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(true).bool(true));
     let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(false));
     let _ = game::set_invincible(m, ped, false);
     let _ = m.call(n::SET_PED_CAN_RAGDOLL, &Args::new().guid(ped).int(1));
