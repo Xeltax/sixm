@@ -69,7 +69,21 @@ pub struct Engine {
     settings: Arc<Settings>,
 }
 impl Engine {
-    pub fn new(root: PathBuf, settings: Settings) -> Self {
+    pub fn new(root: PathBuf, mut settings: Settings) -> Self {
+        if settings.enabled && let Some(url) = &settings.url {
+            match pg::Postgres::new(url, settings.ca.as_deref()) {
+                Ok(backend) => {
+                    // The owner backs PostgreSQL up with its own tools.
+                    settings.daily_backup = false;
+                    return Self::with(Arc::new(backend), root, settings);
+                }
+                // Never SQLite instead: the players' data would seem gone.
+                Err(e) => {
+                    eprintln!("database disabled: {e}");
+                    settings.enabled = false;
+                }
+            }
+        }
         let backend = Arc::new(store::Sqlite::new(root.clone()));
         Self::with(backend, root, settings)
     }

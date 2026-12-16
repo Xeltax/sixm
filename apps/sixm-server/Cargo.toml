@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 larp-net = { path = "../../crates/larp-net" }
-tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
 clap.workspace = true
 toml = "1.2.3"
 serde_json = "1.0.157"
@@ -17,6 +17,16 @@ serde = { version = "1.0.229", features = ["derive"] }
 mlua = { version = "0.12.3", features = ["luau", "serialize"] }
 sixm-script = { version = "0.1.0", path = "../../crates/sixm-script" }
 rusqlite = { version = "0.43.0", default-features = false, features = ["backup", "bundled", "cache", "column_decltype", "functions", "hooks", "limits"] }
+
+# An owner's PostgreSQL server ([database] url). TLS is rustls with ring, as everywhere else here.
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
+postgres-protocol = "0.6.13"
+rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
+bytes = "1"
 
 [lints]
 workspace = true

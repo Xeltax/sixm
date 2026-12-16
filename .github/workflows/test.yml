@@ -60,3 +60,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test (the server's keys)
         run: cargo test -p larp-net --lib -- keyfile identity tls
+
+  # Server databases on PostgreSQL ([database] url), against a real one.
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: owner
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: sixm
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U owner -d sixm"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        env:
+          SIXM_TEST_POSTGRES: postgres://owner:ci-only@127.0.0.1:5432/sixm
+          # Without a server these tests pass without testing; here that is a failure.
+          SIXM_TEST_POSTGRES_REQUIRED: "1"
+        run: cargo test -p sixm-server --bin sixm-server database::pg

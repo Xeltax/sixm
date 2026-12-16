@@ -39,6 +39,9 @@ impl Engine {
             if !config.enabled || closing.load(Ordering::Acquire) {
                 return "database unavailable".into();
             }
+            if config.url.is_some() {
+                return "not with PostgreSQL: use its own tools (psql, pg_dump, pg_restore)".into();
+            }
             let w: Vec<_> = line.split_whitespace().collect();
             let (file,arg)=match w.as_slice(){
                 ["db","list"|"backup"] => (None,""),

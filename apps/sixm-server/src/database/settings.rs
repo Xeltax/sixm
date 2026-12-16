@@ -3,6 +3,10 @@
 pub struct Settings {
     pub enabled: bool,
     daily_backup: bool,
+    /// A PostgreSQL server to use instead of SQLite files, and the file of
+    /// the authority that signed its certificate when it is not a public one.
+    url: Option<pg::Url>,
+    ca: Option<PathBuf>,
     rows: usize,
     bytes: usize,
     sql: usize,
@@ -19,6 +23,8 @@ impl Default for Settings {
         Self {
             enabled: true,
             daily_backup: true,
+            url: None,
+            ca: None,
             rows: 1000,
             bytes: 1 << 20,
             sql: 16384,

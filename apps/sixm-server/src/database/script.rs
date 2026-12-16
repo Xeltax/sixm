@@ -269,6 +269,10 @@ impl Engine {
         vm.api("db")
             .raw_set("NULL", Value::NULL)
             .map_err(|e| e.to_string())?;
+        let dialect = if self.settings.url.is_some() { "postgres" } else { "sqlite" };
+        vm.api("db")
+            .raw_set("dialect", dialect)
+            .map_err(|e| e.to_string())?;
         for key in [
             "run",
             "insert",

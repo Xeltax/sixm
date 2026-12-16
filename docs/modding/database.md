@@ -35,6 +35,26 @@ Use db.thread(function() local v,e=db.scalar.await("SELECT 1"); print(v,e) end) 
 FiveM: MySQL.ready schedules a server thread. MySQL.query.await("SELECT * FROM garage WHERE owner=?", {id}) returns rows. MySQL.Async.fetchAll(sql,args,callback) and exports.oxmysql:query(sql,args,callback) use the same resource file. Optional MySQL.lua library lines require no install. MySQL.single and scalar use the first row; scalar uses the first column. Missing binds are NULL and NULL fields become nil. MySQL.execute and exports.oxmysql:execute alias query. Raw selects return rows. Prepare unwraps a single row and then its single column. Multiple parameter sets are sequential, not atomic; use transaction for all-or-nothing. Database time is not CPU time, and the script keeps its remaining budget on resume.
 Copy examples/notes into the server resources directory. Use /note add hello, restart, then /note list. Notes require a player key. Do not store secrets: server operators have access.
 
+## PostgreSQL instead of SQLite files
+
+For an owner who already runs PostgreSQL, or wants its tools. Without `url`, nothing changes.
+```toml
+[database]
+url="postgres://sixm:password@localhost/sixm"
+# ca="authority.pem"  # when the server's certificate is not from a public authority
+```
+The role in `url` needs the database and the right to make roles: `CREATE ROLE sixm LOGIN CREATEROLE PASSWORD '...'` and `CREATE DATABASE sixm OWNER sixm`. Each resource gets a schema (`res_name`, or `group_name` for a group) and a role that reaches only that schema. To a server on another machine the connection is always TLS with a checked certificate, unless the address ends in `?sslmode=disable`. An address that can't be used disables the database; SixM never falls back to files. No existing data is moved.
+
+The `db` calls, their callbacks and the limits are the same, except `file_bytes`: PostgreSQL's owner sets the space. SQL is PostgreSQL's, so a resource for both asks `db.dialect` (`"sqlite"` or `"postgres"`). What differs:
+
+- Parameters may be `?`, `?1`, `:name`, `@name` or `$1`, one kind at a time. Write `??` for the jsonb operator `?`.
+- `db.insert` answers the first column of `RETURNING`. Without it, one new row answers the last number a counter gave, and several rows are refused.
+- A `boolean` reads as true or false, `numeric` as a number (cast it to text to keep every digit), times as UTC text, `json` as text. Cast arrays and other types to text.
+- `SELECT`, `WITH`, `VALUES`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, and `CREATE`, `ALTER` and `DROP` for tables and indexes. No views, functions, `SET` or `DO`.
+- A script can read the names of other schemas and tables in PostgreSQL's catalogue, not their rows.
+- MySQL names (`MySQL.*`, `oxmysql`) answer an error.
+- The `db` console commands and daily backups are for SQLite files. Back up with `pg_dump`.
+
 ## Porting MySQL statements
 
 Only MySQL names translate SQL. Native db calls keep SQLite syntax. The translator runs on the file worker and all generated indexes share the original transaction and authorizer. Use one statement per call or a transaction list; pass data as bindings. Backtick identifiers and string literals are preserved. MySQL text accepts escaped quotes, backslash, newline, carriage return, tab and escaped percent or underscore (including literal LIKE patterns). NUL and unknown escapes are refused. Prefer bindings. Native db calls do not decode MySQL escapes.
