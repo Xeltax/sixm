@@ -448,6 +448,8 @@ impl Organizers {
                             look_ahead(m, ped);
                         }
                         if let Some((old, found)) = o.before.take() {
+                            // They may have to wait to be deleted: not in sight.
+                            show(m, old, false);
                             leaving.push(Orphan::Found { ped: old, found, touched: true });
                         }
                         o.turn = false;
