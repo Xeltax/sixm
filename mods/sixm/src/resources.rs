@@ -1435,6 +1435,13 @@ fn ped_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
             None => (false, Some("the game did not take it")),
         })
     })?;
+    // `ped.hide(on)`: our own player out of sight on this screen, held still,
+    // for a script that shows someone else in their place. Ends with the resource.
+    let owner = vm.name().to_owned();
+    vm.function("ped", "hide", move |_, on: bool| {
+        crate::ped_hide::ask(&owner, on);
+        Ok(())
+    })?;
     camera_calls(vm, m)?;
     let m = m.clone();
     vm.function(
@@ -1527,6 +1534,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_home::release(name);
     crate::game_text::release(name);
     crate::script_cam::release(name);
+    crate::ped_hide::release(name);
     errors
 }
 
@@ -1556,6 +1564,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::game_home::release(name);
     crate::game_text::release(name);
     crate::script_cam::release(name);
+    crate::ped_hide::release(name);
     crate::car_tune::release(name);
 }
 
@@ -2221,6 +2230,7 @@ pub fn unload(m: &Mod) {
     with_rt(|rt| {
         rt.race_organizers.unload(m);
         rt.placed_peds.unload(m);
+        crate::ped_hide::unload(m);
     });
 }
 

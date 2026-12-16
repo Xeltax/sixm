@@ -161,6 +161,7 @@ mod quit;
 mod resources;
 mod god;
 mod ped_flags;
+mod ped_hide;
 mod ragdoll;
 mod script_map;
 mod tp;
@@ -412,6 +413,7 @@ fn main(m: Mod, provider: *const ()) {
         sky_cam::tick(&ticker);
         killer_cam::tick(&ticker);
         script_cam::tick(&ticker);
+        ped_hide::tick(&ticker);
         fx_trace::tick(&ticker);
         far_cars::finish_frame(&ticker);
         timed(&ticker, "skin", || skin::tick(&ticker));
