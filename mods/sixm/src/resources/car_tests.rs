@@ -474,3 +474,17 @@ fn a_shared_car_is_the_drivers_only_while_it_is_theirs() {
     );
     crate::objects::unbind_for_test(9020);
 }
+
+#[test]
+fn the_street_is_cleared_only_in_free_roam_and_within_a_sane_circle() {
+    let roam = Roam::new("street", Some("story"));
+    let (vm, _shared, _m) = script("admin");
+    vm.load("story", "local n, why = car.clear_street(10) assert(n == false and why == 'not in free roam', why)").unwrap();
+    roam.note(Some("free"));
+    // Nothing of the game is there to look through in a test.
+    vm.load("free", "local n, why = car.clear_street(10, {x = 1, y = 2, z = 3}) assert(n == false and why == 'no native', why)").unwrap();
+    for bad in ["0", "101", "0/0", "-5", "10, {x = 1, y = 2}", "10, {x = 1, y = 0/0, z = 3}", ""] {
+        assert!(vm.load("bad", &format!("car.clear_street({bad})")).is_err(), "{bad}");
+    }
+    assert!(changes().is_empty());
+}

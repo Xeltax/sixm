@@ -799,6 +799,52 @@ pub(crate) fn games_own(population: Option<i32>) -> bool {
     population.is_some_and(|t| (1..7).contains(&t))
 }
 
+/// How far `g` is from `at` and its population type, when it is one of the
+/// game's own vehicles within `reach`: not a shared car, not a copy of one,
+/// not one sixm or a script made, and not already going.
+fn street_car(m: &Mod, g: larp_mod_api::Guid, at: larp_mod_api::Vector3, reach: f32) -> Option<(f32, i32)> {
+    if crate::objects::is_object(g) || crate::puppets::is_puppet(g) || crate::is_ours(g) {
+        return None;
+    }
+    let far = larp_mod_api::game::coords(m, g)?.distance(at);
+    if far >= reach {
+        return None;
+    }
+    let population = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int());
+    population.filter(|_| games_own(population)).map(|p| (far, p))
+}
+
+/// The most `car.clear_street` takes away in one call.
+pub(crate) const CLEAR_MOST: usize = 32;
+
+/// `car.clear_street(radius, at?)`: takes away the game's own vehicles within
+/// `radius` of `at` (none: the player), the nearest first, as
+/// [`RaceCar::sweep_traffic`] does. Never the one the player is in. How many,
+/// or why not.
+pub(crate) fn clear_street(m: &Mod, at: Option<larp_mod_api::Vector3>, radius: f32) -> Result<usize, &'static str> {
+    if !crate::story::free(m) {
+        return Err("not in free roam");
+    }
+    let me = larp_mod_api::game::player_ped(m).ok_or("no player")?;
+    let at = at.or_else(|| larp_mod_api::game::coords(m, me)).ok_or("no player")?;
+    let mine = crate::world::vehicle_of(m, me);
+    let mut found: Vec<_> = crate::pool::vehicles()
+        .ok_or("no native")?
+        .into_iter()
+        .filter(|g| Some(*g) != mine)
+        .filter_map(|g| street_car(m, g, at, radius).map(|(far, _)| (far, g)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.truncate(CLEAR_MOST);
+    for (_, g) in &found {
+        crate::puppets::retire_car(m, *g);
+    }
+    if !found.is_empty() {
+        m.log(&format!("car.clear_street: cleared {} of the game's vehicles", found.len()));
+    }
+    Ok(found.len())
+}
+
 /// Whether the game's own vehicles around the player are cleared: in a race
 /// as it says, elsewhere in free roam on a server with `ambient = false`.
 fn sweeps(race_traffic: Option<bool>, ambient: Option<bool>, free_roam: bool) -> bool {
@@ -1116,22 +1162,12 @@ impl RaceCar {
             if cleared.len() >= SWEEP_MOST {
                 break;
             }
-            if Some(g) == mine
-                || Some(g) == self.kept
-                || crate::objects::is_object(g)
-                || crate::puppets::is_puppet(g)
-                || crate::puppets::retired(g)
-                || crate::is_ours(g)
-                || !larp_mod_api::game::coords(m, g).is_some_and(|c| c.distance(here) < SWEEP_REACH)
-            {
+            if Some(g) == mine || Some(g) == self.kept {
                 continue;
             }
-            let population = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int());
-            if !games_own(population) {
-                continue;
-            }
+            let Some((_, population)) = street_car(m, g, here, SWEEP_REACH) else { continue };
             crate::puppets::retire_car(m, g);
-            cleared.push(format!("{:x}/{}", crate::world::model_of(m, g).unwrap_or(0), population.unwrap_or(-1)));
+            cleared.push(format!("{:x}/{}", crate::world::model_of(m, g).unwrap_or(0), population));
         }
         if !cleared.is_empty() {
             self.swept = self.swept.saturating_add(cleared.len() as u32);

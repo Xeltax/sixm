@@ -3036,6 +3036,9 @@ impl Runtime {
     }
 }
 
+/// The widest circle `car.clear_street` clears (m).
+const STREET_REACH: f64 = 100.0;
+
 /// `car.repair()` and `car.flip()` for the car you drive, and `car.health()`
 /// for the car you are in. A call that cannot be done answers false and why.
 /// No request is kept, so nothing is given back when the resource stops or
@@ -3055,6 +3058,25 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
     };
     vm.function("car", "repair", act("fix"))?;
     vm.function("car", "flip", act("flip"))?;
+    let mm = m.clone();
+    vm.function("car", "clear_street", move |_, (radius, at): (f64, Option<Table>)| {
+        if !(1.0..=STREET_REACH).contains(&radius) {
+            return Err(mlua::Error::runtime("car.clear_street: the radius is 1 to 100 metres"));
+        }
+        let at = at
+            .map(|t| {
+                let part = |k: &str| {
+                    let v = t.get::<f64>(k).ok().filter(|v| v.is_finite());
+                    v.map(|v| v as f32).ok_or_else(|| mlua::Error::runtime("car.clear_street: at is {x = , y = , z = }"))
+                };
+                Ok::<_, mlua::Error>(larp_mod_api::Vector3::new(part("x")?, part("y")?, part("z")?))
+            })
+            .transpose()?;
+        Ok(match crate::race::clear_street(&mm, at, radius as f32) {
+            Ok(cleared) => (Value::Integer(cleared as i64), None),
+            Err(why) => (Value::Boolean(false), Some(why)),
+        })
+    })?;
     car_door_functions(vm, shared, m)?;
     let m = m.clone();
     vm.function("car", "health", move |lua, ()| {
