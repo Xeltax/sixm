@@ -6,6 +6,8 @@
 //! native, so this works on the one build they were found in and does
 //! nothing on another.
 
+#[path = "outfit_made.rs"]
+pub(crate) mod made;
 #[path = "outfit_own.rs"]
 mod own;
 #[path = "outfit_queue.rs"]

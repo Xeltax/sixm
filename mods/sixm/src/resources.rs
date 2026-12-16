@@ -243,6 +243,8 @@ struct Shared {
     placed_peds: BTreeMap<String, Vec<crate::race_organizers::Want>>,
     /// The look of each person a resource placed, in its order (`peds.presets`).
     placed_looks: BTreeMap<String, Vec<Option<u32>>>,
+    /// How each of them is doing (`peds.states`).
+    placed_states: BTreeMap<String, Vec<crate::race_organizers::PlacedState>>,
     /// The clothes of each person a resource placed, in its order (`items`).
     placed_clothes: BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
     placed_dressed: BTreeMap<String, std::time::Instant>,
@@ -404,6 +406,7 @@ impl Shared {
         self.placed_changed.remove(owner);
         self.placed_clothes.remove(owner);
         self.placed_dressed.remove(owner);
+        self.placed_states.remove(owner);
     }
 
     /// How many people the resources other than `owner` ask for.
@@ -690,7 +693,12 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
         }
         let mut sh = place_shared.borrow_mut();
         let now = std::time::Instant::now();
-        if sh.placed_peds.get(&owner).map_or(want.is_empty(), |old| *old == want) {
+        let same = |old: &Vec<org::Want>| org::same_people(old, &want);
+        if sh.placed_peds.get(&owner).map_or(want.is_empty(), same) {
+            // Facing another way: turned where they stand, as often as asked.
+            if let Some(old) = sh.placed_peds.get_mut(&owner) {
+                *old = want;
+            }
             // The same people: only what they wear may have changed. They
             // are dressed again, not made again, a few times a second at most.
             if sh.placed_clothes.get(&owner).map_or(true, |old| *old == clothes) {
@@ -713,6 +721,8 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             return Ok((false, Some("changed less than a second ago")));
         }
         sh.placed_changed.insert(owner.clone(), now);
+        // What is known is of the people before.
+        sh.placed_states.remove(&owner);
         if want.is_empty() {
             sh.placed_peds.remove(&owner);
             sh.placed_clothes.remove(&owner);
@@ -734,6 +744,27 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             }
         }
         Ok(t)
+    })?;
+    let (states_shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("peds", "states", move |lua, ()| {
+        let (states, missing) = (lua.create_table()?, lua.create_table()?);
+        let sh = states_shared.borrow();
+        // Those just asked for have no state before the next frame.
+        let asked = sh.placed_peds.get(&owner).map_or(0, Vec::len);
+        let known = sh.placed_states.get(&owner).map(Vec::as_slice).unwrap_or(&[]);
+        for i in 0..asked {
+            let (state, unknown) = match known.get(i) {
+                Some(org::PlacedState::Here) => ("here", None),
+                Some(org::PlacedState::Failed(look)) => ("failed", look.as_ref().map(|l| &l.unknown)),
+                Some(org::PlacedState::Waiting) | None => ("waiting", None),
+            };
+            states.raw_set(i + 1, state)?;
+            match unknown {
+                Some(u) => missing.raw_set(i + 1, u.iter().map(|p| format!("{p:08x}")).collect::<Vec<_>>())?,
+                None => missing.raw_set(i + 1, false)?,
+            }
+        }
+        Ok((states, missing))
     })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("peds", "clear", move |_, ()| {
@@ -2011,6 +2042,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
             let mine = crate::race::merged(&s.map_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.race_organizers.see(rt.placed_peds.others());
+            crate::tailor::tick(m);
 
             rt.markers.step(m, &s.markers);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
@@ -2018,9 +2050,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
             rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, running);
         }
         let looks = rt.placed_peds.looks(crate::outfit::preset_of);
+        let states = rt.placed_peds.states();
         {
             let mut s = rt.shared.borrow_mut();
             s.placed_looks = looks;
+            s.placed_states = states;
             if let Some(car) = s.race_seat.take() {
                 // Out of the race (left, finished): a move to its grid not
                 // yet started never comes.
@@ -2201,6 +2235,7 @@ pub fn unload(m: &Mod) {
     with_rt(|rt| {
         rt.race_organizers.unload(m);
         rt.placed_peds.unload(m);
+        crate::tailor::unload(m);
     });
 }
 
@@ -5337,6 +5372,40 @@ mod input_tests {
     }
 
     #[test]
+    fn peds_place_takes_a_look_made_to_measure_and_turns_without_making_again() {
+        let (vm, shared) = people_vm("shop", true);
+        vm.load(
+            "made",
+            r#"
+            function who(heading, face)
+                return {{x=1, y=2, z=3, heading=heading, model='0c5b4035', pieces={face or 'c83bab95', '5f119040:1e2f0834'}}}
+            end
+            assert(peds.place(who(0)))
+            local states, missing = peds.states()
+            assert(#states == 1 and states[1] == "waiting" and missing[1] == false)
+            for _, bad in {{'xyz'}, {}, {'1', '1:2'}, 'c83bab95', {''}} do
+                assert(not pcall(peds.place, {{x=1, y=2, z=3, model='0c5b4035', pieces=bad}}))
+            end
+            assert(not pcall(peds.place, {{x=1, y=2, z=3, model='0c5b4035', preset='00000001', pieces={'1'}}}))
+            "#,
+        )
+        .unwrap();
+        let stamp = shared.borrow().placed_changed["shop"];
+        // Turned as often as a mouse moves: the same person.
+        vm.load("turn", "for i = 1, 90 do assert(peds.place(who(i))) end").unwrap();
+        assert_eq!(shared.borrow().placed_peds["shop"][0].heading, 90.0);
+        assert_eq!(shared.borrow().placed_changed["shop"], stamp);
+        // Another face is another person, within the limit.
+        vm.load("face", "assert(not peds.place(who(90, '00000001')))").unwrap();
+        // The list read back says who can't be made, and what is missing.
+        shared.borrow_mut().placed_states.insert(
+            "shop".into(),
+            vec![crate::race_organizers::PlacedState::Failed(Some(crate::tailor::Failed { why: "", unknown: vec![0xab] }))],
+        );
+        vm.load("failed", "local s, m = peds.states() assert(s[1] == 'failed' and m[1][1] == '000000ab')").unwrap();
+    }
+
+    #[test]
     fn peds_place_keeps_a_list_and_the_same_list_again_does_nothing() {
         let (vm, shared) = people_vm("shop", true);
         vm.load(
@@ -5451,7 +5520,7 @@ mod input_tests {
     #[test]
     fn peds_place_shares_the_games_sixty_four_with_the_race_and_other_resources() {
         let (vm, shared) = people_vm("shop", true);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         let want = |n: usize| vec![one; n];
         {
             let mut s = shared.borrow_mut();
@@ -5481,7 +5550,7 @@ mod input_tests {
     fn the_race_has_the_games_sixty_four_less_what_resources_placed() {
         let mut shared = Shared::default();
         assert_eq!(shared.race_room(), 64);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         shared.placed_peds.insert("shop".into(), vec![one; 30]);
         assert_eq!(shared.race_room(), 34);
         shared.placed_peds.insert("bus".into(), vec![one; 16]);
@@ -5502,7 +5571,7 @@ mod input_tests {
     #[test]
     fn a_failed_start_takes_its_people_away_and_leaves_the_others() {
         let (vm, shared) = people_vm("taxi", true);
-        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2, preset: None, dressed: false };
+        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2, preset: None, dressed: false, look: None };
         shared.borrow_mut().placed_peds.insert("bus".into(), vec![other]);
         // The first script places people; a later one fails to load.
         vm.load("first", &format!("assert(peds.place({}))", people(2, 0))).unwrap();
@@ -5522,7 +5591,7 @@ mod input_tests {
         let mut rt = Runtime::default();
         let taxi = larp_mod_api::Guid { low: 7, high: 1 };
         let bus = larp_mod_api::Guid { low: 8, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         for (name, ped) in [("people-stop-taxi", taxi), ("people-stop-bus", bus)] {
             let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
             placed_peds(&vm, &rt.shared, true).unwrap();
@@ -5559,7 +5628,7 @@ mod input_tests {
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-told-test").unwrap();
         let (race_ped, shop_ped) = (larp_mod_api::Guid { low: 21, high: 1 }, larp_mod_api::Guid { low: 22, high: 1 });
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         let mut placed = Placed::default();
         placed.stand("shop", want, shop_ped);
         let wants = BTreeMap::from([("shop".to_owned(), vec![want])]);
@@ -5583,7 +5652,7 @@ mod input_tests {
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-running-test").unwrap();
         let ped = larp_mod_api::Guid { low: 23, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         let race = Organizers::default();
         let mut placed = Placed::default();
         // A list left behind by a resource that is not running makes no set.

@@ -139,6 +139,7 @@ mod voice {
 }
 mod stats;
 mod low_fps;
+mod tailor;
 mod takeoff;
 mod things;
 mod held;
