@@ -517,6 +517,8 @@ struct Hub {
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
     object_relays: BTreeMap<u32, ObjectRelay>,
+    script_looks: VecDeque<u32>,
+    script_looks_sent: Instant,
     /// Zones whose games share none of their own people, traffic and parked
     /// cars: only what players and scripts put there is seen in one.
     quiet_zones: std::collections::BTreeSet<u32>,
@@ -561,6 +563,7 @@ impl Hub {
     fn remove_object(&mut self, id: u32) -> Option<NetObject> {
         self.grants.remove(&id);
         self.object_relays.remove(&id);
+        self.script_looks.retain(|queued| *queued != id);
         self.objects.remove(&id)
     }
     fn world_now(&self) -> World {
@@ -1440,6 +1443,45 @@ impl Handle {
         Some(object.id)
     }
 
+    /// Sets the looks of shared car `object` to `set` (kit, preset, parts and
+    /// dirt; version and model are the server's to fill in) and tells everyone
+    /// in its zone, its owner included, who bring their copies to it. Returns
+    /// the version now stored, or why not. Looks the car already has change
+    /// nothing and are not sent. A car whose owner's connection did
+    /// not agree to [`crate::world::CAR_LOOKS`] is refused, as its copy would
+    /// then differ from what the server holds.
+    pub fn set_car_looks(
+        &self,
+        object: u32,
+        set: crate::proto::VehicleLooks,
+    ) -> Result<u32, &'static str> {
+        let mut h = hub(&self.hub);
+        let owner = h.objects.get(&object).ok_or("no such object")?.owner;
+        match h.peers.get(&owner) {
+            None => return Err("its owner is not connected"),
+            Some(p) if p.mod_bits & crate::world::CAR_LOOKS == 0 => {
+                return Err("its owner's game is too old to take looks");
+            }
+            Some(_) => {}
+        }
+        let pending = h.script_looks.contains(&object);
+        if !pending && h.script_looks.len() >= 128 {
+            return Err("the script looks queue is full; try again");
+        }
+        let o = h.objects.get_mut(&object).ok_or("no such object")?;
+        let before = o.looks.as_ref().map(|l| l.version);
+        let version = o.set_looks(set)?;
+        if before != Some(version) && !pending {
+            h.script_looks.push_back(object);
+        }
+        Ok(version)
+    }
+
+    /// The looks stored for shared car `object`, if it has any.
+    pub fn car_looks(&self, object: u32) -> Option<crate::proto::VehicleLooks> {
+        hub(&self.hub).objects.get(&object)?.looks.clone()
+    }
+
     /// Removes a shared object, whoever's it is.
     pub fn remove_object(&self, object: u32) -> bool {
         let mut h = hub(&self.hub);
@@ -1526,6 +1568,8 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         grants: BTreeMap::new(),
         objects: BTreeMap::new(),
         object_relays: BTreeMap::new(),
+        script_looks: VecDeque::new(),
+        script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
         event_limit: options.event_limit,
         character_names,
@@ -1605,6 +1649,18 @@ async fn keep(shared: Shared, log: Log) {
         // Populations.
         let told: Vec<(u32, Option<u32>, u32)> = {
             let mut h = hub(&shared);
+            // One bounded zone-wide batch per second, even after a late
+            // keeper tick. An object appears once and carries its latest set.
+            if h.script_looks_sent.elapsed() >= Duration::from_secs(1) {
+                h.script_looks_sent = Instant::now();
+                for _ in 0..16 {
+                    let Some(id) = h.script_looks.pop_front() else { break };
+                    let Some(o) = h.objects.get(&id) else { continue };
+                    let zone = h.zone_of(o.owner);
+                    let update = ServerMsg::Object { object: o.clone() };
+                    h.tell_zone(zone, 0, &update);
+                }
+            }
             h.sync_things();
             let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
             let before: BTreeMap<u32, Option<u32>> = h.peers.iter().map(|(id, p)| (*id, p.population.and_then(|(l, _)| l))).collect();
@@ -2980,6 +3036,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if me.conn.stable_id() != conn.stable_id() { continue; }
                         let zone = me.zone;
                         let visible = h.objects.get(&object).is_some_and(|o| o.street.is_none() || h.object_relays.contains_key(&object));
+                        // Do not let a pre-publication owner read replace a
+                        // newer explicit set still waiting in the batch.
+                        if h.script_looks.contains(&object) { continue; }
                         let Some(o) = h.objects.get_mut(&object) else { continue };
                         if o.cache_looks(id, looks) != crate::proto::LooksCacheResult::Updated { continue; }
                         let update = ServerMsg::Object { object: o.clone() };
@@ -3313,11 +3372,11 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 
 #[test]
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
-    use crate::world::{COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
+    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
     let all = offer();
     assert_eq!(welcome_bits(all, true), all);
     assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE));
+    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true), None);
@@ -3546,3 +3605,20 @@ fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
 #[cfg(test)]
 #[path = "crowd_meter.rs"]
 pub(crate) mod crowd_meter;
+
+#[cfg(test)]
+mod car_looks_tests {
+    use super::*;
+
+    #[test]
+    fn looks_are_not_set_on_a_car_whose_owner_is_not_connected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 2, ..Default::default() };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let car: NetObject = serde_json::from_str(r#"{"id":8,"owner":99,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#).unwrap();
+        hub(&server.hub).objects.insert(8, car);
+        let set = crate::proto::VehicleLooks { kit: 5, parts: vec![(1, 2)], ..Default::default() };
+        assert_eq!(server.handle().set_car_looks(8, set), Err("its owner is not connected"));
+        assert_eq!(server.handle().car_looks(8), None);
+    }
+}

@@ -249,11 +249,13 @@ fn strokes(mut rows: [u8; 5], mut rect: impl FnMut(usize, usize, usize, usize)) 
     }
 }
 
-fn plate_name(name: &str) -> String {
-    let mut label: String = name
+/// `text` in the letters the fallback's font has, the rest as `?`: at most
+/// `most` characters, with no space at either end.
+fn plain(text: &str, most: usize) -> String {
+    let mut label: String = text
         .trim()
         .chars()
-        .take(MAX_NAME_CHARS)
+        .take(most)
         .map(|c| match c {
             'A'..='Z' | 'a'..='z' | '0'..='9' | ' ' | '_' | '-' | '.' => c,
             _ if c.is_whitespace() => ' ',
@@ -263,6 +265,11 @@ fn plate_name(name: &str) -> String {
     while label.ends_with(' ') {
         label.pop();
     }
+    label
+}
+
+fn plate_name(name: &str) -> String {
+    let mut label = plain(name, MAX_NAME_CHARS);
     if label.is_empty() {
         label.push_str("Player");
     }
@@ -281,18 +288,24 @@ fn plate_tag(text: &str) -> String {
         .collect()
 }
 
-/// The name as egui shows it: any letters, no control characters.
-fn shown_name(name: &str) -> String {
-    let label: String = name
+/// `text` as egui shows it: any letters, no control characters, at most
+/// `most` of them, with no space at either end.
+fn shown_text(text: &str, most: usize) -> String {
+    let label: String = text
         .trim()
         .chars()
         // Nor the marks that turn text around or hide in it.
         .filter(|c| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
-        .take(MAX_NAME_CHARS)
+        .take(most)
         .collect();
-    match label.trim_end() {
-        "" => "Player".to_owned(),
-        trimmed => trimmed.to_owned(),
+    label.trim_end().to_owned()
+}
+
+/// The name as egui shows it.
+fn shown_name(name: &str) -> String {
+    match shown_text(name, MAX_NAME_CHARS) {
+        label if label.is_empty() => "Player".to_owned(),
+        label => label,
     }
 }
 
@@ -361,7 +374,12 @@ impl Plate {
     fn new(name: &str, id: &str, x: f32, y: f32, aspect: f32, scale: f32) -> Self {
         let dy = 0.00295 * scale;
         let dx = dy / aspect;
-        let badge = (id.len() * 4 + 3) as f32;
+        // A label has no number, so no badge.
+        let badge = if id.is_empty() {
+            0.0
+        } else {
+            (id.len() * 4 + 3) as f32
+        };
         let width = (name.len() * 4 + 6) as f32 + badge;
         let half = width * dx / 2.0;
         Self {
@@ -397,13 +415,15 @@ impl Plate {
         let top = y - 11.0 * dy;
         rect(x, top + 5.5 * dy, width * dx, 9.0 * dy, Ink::Shadow);
         rect(x, top + 4.5 * dy, width * dx, 9.0 * dy, Ink::Card);
-        rect(
-            left + (width - badge / 2.0) * dx,
-            top + 4.5 * dy,
-            badge * dx,
-            9.0 * dy,
-            Ink::Badge,
-        );
+        if badge > 0.0 {
+            rect(
+                left + (width - badge / 2.0) * dx,
+                top + 4.5 * dy,
+                badge * dx,
+                9.0 * dy,
+                Ink::Badge,
+            );
+        }
         rect(left + 0.5 * dx, top + 4.5 * dy, dx, 9.0 * dy, Ink::Accent);
         for (text, start, ink) in [(name, 4.0, Ink::Text), (id, width - badge + 2.0, Ink::Id)] {
             for (i, c) in text.bytes().enumerate() {
@@ -592,11 +612,15 @@ fn still_shown(seen: Option<&Seen>, guid: Guid, now: Instant) -> bool {
 }
 
 pub(crate) fn draw(m: &Mod) {
-    if !shown() || crate::map_visibility::open() {
+    if crate::map_visibility::open() {
         return;
     }
     let picked = PICKED.lock().unwrap_or_else(|e| e.into_inner());
-    if !picked.1.is_some_and(|at| at.elapsed() <= PICKED_FOR) || picked.0.is_empty() {
+    // Names as before; a resource's labels (`label.set`) need no players.
+    let names =
+        shown() && picked.1.is_some_and(|at| at.elapsed() <= PICKED_FOR) && !picked.0.is_empty();
+    let labels_wanted = crate::labels::any();
+    if !names && !labels_wanted {
         return;
     }
     let frame = m.call(n::GET_FRAME_COUNT, &Args::new()).map(|r| r.uint());
@@ -619,7 +643,7 @@ pub(crate) fn draw(m: &Mod) {
         return;
     }
     // The frame's number, our ped, where it is, and the fade.
-    let mut calls = 4;
+    let mut calls: u64 = 4;
     let now = Instant::now();
     let range = range() as f32;
     let mut nearby: Vec<_> = picked
@@ -627,7 +651,8 @@ pub(crate) fn draw(m: &Mod) {
         .iter()
         .filter_map(|c| {
             let distance = here.distance(c.at);
-            (c.guid != me
+            (names
+                && c.guid != me
                 && distance <= range
                 && now.saturating_duration_since(c.heard) <= Duration::from_secs(2))
             .then_some((distance, c.id, c.guid, c.name.as_str()))
@@ -678,19 +703,18 @@ pub(crate) fn draw(m: &Mod) {
             script::ped::get_ped_bone_coords(m, guid, HEAD_BONE, Vector3::new(0.0, 0.0, 0.0))
         });
         let head = anchor(at, head.flatten());
-        let (mut x, mut y) = (f32::NAN, f32::NAN);
         calls += 1;
-        let visible = m
-            .call(
-                n::GET_SCREEN_COORD_FROM_WORLD_COORD,
-                &Args::new().vector(head).ptr(&mut x).ptr(&mut y),
-            )
-            .is_some_and(|r| r.bool());
-        if visible && projected(x, y) {
+        if let Some((x, y)) = on_screen(m, head) {
             tags.push((distance, id, x, y, name));
         }
     }
     drop(seen);
+    // Then the labels, nearest first, in what the names leave.
+    let labels = if labels_wanted {
+        label_tags(m, here, &mut calls)
+    } else {
+        Vec::new()
+    };
     // Another player is the same kind of character as ours, with our most
     // health (as their copies here are given).
     calls += 1;
@@ -716,15 +740,88 @@ pub(crate) fn draw(m: &Mod) {
                 armour: them.and_then(|c| c.armour).map(armour_share),
                 voice: voice_of(id),
                 tag: tag_of(id, name),
+                label: false,
+                label_colour: None,
             }
         })
+        // The names come first: a label never covers one.
+        .chain(labels.iter().map(|l| {
+            let (scale, opacity) = crate::labels::look(l.distance, l.range);
+            crate::ui::plates::Plate {
+                x: l.x,
+                y: l.y,
+                name: l.text.clone(),
+                id: 0,
+                scale: (scale * l.style.size).clamp(0.5, 1.5),
+                opacity,
+                health: None,
+                armour: None,
+                voice: crate::ui::plates::Voice::Quiet,
+                tag: None,
+                label: true,
+                label_colour: l.style.colour,
+            }
+        }))
         .collect();
-    if crate::ui::show_plates(m, plates) || tags.is_empty() {
+    if crate::ui::show_plates(m, plates) || (tags.is_empty() && labels.is_empty()) {
         return;
     }
     let began = Instant::now();
-    fallback(m, &tags, range);
+    fallback(m, &tags, &labels, range);
     perf::drawn(began.elapsed(), perf::Drawn::Rects);
+}
+
+/// Where the world point `at` is on the screen, as a share across and down,
+/// if the screen shows it.
+fn on_screen(m: &Mod, at: Vector3) -> Option<(f32, f32)> {
+    let (mut x, mut y) = (f32::NAN, f32::NAN);
+    let visible = m
+        .call(
+            n::GET_SCREEN_COORD_FROM_WORLD_COORD,
+            &Args::new().vector(at).ptr(&mut x).ptr(&mut y),
+        )
+        .is_some_and(|r| r.bool());
+    (visible && projected(x, y)).then_some((x, y))
+}
+
+/// A resource's label to draw: how far, where on the screen, its text and
+/// range.
+struct LabelTag {
+    distance: f32,
+    x: f32,
+    y: f32,
+    text: String,
+    range: f32,
+    style: crate::labels::Style,
+}
+
+/// The nearest labels (`label.set`) near `here` that the screen shows, at
+/// most [`crate::labels::MAX_SHOWN`], nearest first. Walls hide nothing:
+/// a label is a place, not a thing in the world.
+fn label_tags(m: &Mod, here: Vector3, calls: &mut u64) -> Vec<LabelTag> {
+    let mut out = Vec::new();
+    for near in crate::labels::nearest([here.x, here.y, here.z]) {
+        if out.len() == crate::labels::MAX_SHOWN {
+            break;
+        }
+        let text = shown_text(&near.text, crate::labels::MAX_CHARS);
+        if text.is_empty() || crate::labels::look(near.distance, near.range).1 <= 0.03 {
+            continue;
+        }
+        *calls += 1;
+        let [x, y, z] = near.at;
+        if let Some((x, y)) = on_screen(m, Vector3::new(x, y, z + near.style.height)) {
+            out.push(LabelTag {
+                distance: near.distance,
+                x,
+                y,
+                text,
+                range: near.range,
+                style: near.style,
+            });
+        }
+    }
+    out
 }
 
 /// `health` as a share of `most`, from 0 to 1.
@@ -778,43 +875,107 @@ fn fit_plate(
         })
 }
 
-/// The nearest plates in the game's own rectangles, where egui does not draw.
-fn fallback(m: &Mod, tags: &[(f32, u32, f32, f32, &str)], range: f32) {
-    let aspect = m
-        .call(n::GET_ASPECT_RATIO, &Args::new())
-        .map(|r| r.float())
-        .filter(|a| (1.0..=5.0).contains(a))
-        .unwrap_or(16.0 / 9.0);
+/// A plate the fallback draws: its words, badge (none for a label), where it
+/// goes and how faded.
+struct Chosen {
+    label: String,
+    badge: String,
+    plate: Plate,
+    opacity: f32,
+    colour: Option<[u8; 3]>,
+}
+
+/// The plates the fallback draws from what the screen shows, all from the
+/// one budget of [`MAX_DRAW_RECTS`] rectangles and one set of places taken:
+/// the names first, nearest first (at most [`MAX_FALLBACK`]), then the
+/// labels, nearest first, in what is left. A plate that does not fit, or
+/// would cover one chosen, is left out of this frame whole.
+fn choose(
+    tags: &[(f32, u32, f32, f32, &str)],
+    labels: &[LabelTag],
+    range: f32,
+    aspect: f32,
+) -> Vec<Chosen> {
     let mut rects_left = MAX_DRAW_RECTS;
-    let mut placed = Vec::with_capacity(MAX_FALLBACK);
+    let mut placed: Vec<Bounds> = Vec::with_capacity(MAX_FALLBACK);
+    let mut chosen = Vec::new();
     for &(distance, id, x, y, name) in tags {
         // An admin's tag goes before the name, in the letters this font has.
         let tag = tag_of(id, name).map(|t| (plate_tag(&t.text), t.color));
         let badge = format!("{id:02}");
         let (scale, opacity) = style(distance, range);
-        let fit = fit_plate(&plate_name(name), tag, &badge, rects_left, &placed, |label| {
-            Plate::new(label, &badge, x, y, aspect, scale)
+        let fit = fit_plate(
+            &plate_name(name),
+            tag,
+            &badge,
+            rects_left,
+            &placed,
+            |label| Plate::new(label, &badge, x, y, aspect, scale),
+        );
+        let Some((label, plate, needed)) = fit else {
+            continue;
+        };
+        rects_left -= needed;
+        placed.push(plate.bounds());
+        chosen.push(Chosen {
+            label,
+            badge,
+            plate,
+            opacity,
+            colour: None,
+        });
+        if chosen.len() == MAX_FALLBACK {
+            break;
+        }
+    }
+    for l in labels {
+        let text = plain(&l.text, crate::labels::MAX_CHARS);
+        if text.is_empty() {
+            continue;
+        }
+        let (scale, opacity) = crate::labels::look(l.distance, l.range);
+        let fit = fit_plate(&text, None, "", rects_left, &placed, |label| {
+            Plate::new(label, "", l.x, l.y, aspect, (scale * l.style.size).clamp(0.5, 1.5))
         });
         let Some((label, plate, needed)) = fit else {
             continue;
         };
-        let bounds = plate.bounds();
         rects_left -= needed;
+        placed.push(plate.bounds());
+        chosen.push(Chosen {
+            label,
+            badge: String::new(),
+            plate,
+            opacity,
+            colour: l.style.colour,
+        });
+    }
+    chosen
+}
+
+/// The nearest plates in the game's own rectangles, where egui does not draw.
+fn fallback(m: &Mod, tags: &[(f32, u32, f32, f32, &str)], labels: &[LabelTag], range: f32) {
+    let aspect = m
+        .call(n::GET_ASPECT_RATIO, &Args::new())
+        .map(|r| r.float())
+        .filter(|a| (1.0..=5.0).contains(a))
+        .unwrap_or(16.0 / 9.0);
+    for c in choose(tags, labels, range, aspect) {
         let mut available = true;
         crate::low_fps::span("plate_fallback", || {
-            plate.draw(&label, &badge, |x, y, w, h, ink| {
+            c.plate.draw(&c.label, &c.badge, |x, y, w, h, ink| {
                 if available {
-                    let [r, g, b, a] = color(ink, opacity);
+                    let ink = match (ink, c.colour) {
+                        (Ink::Text, Some(colour)) => Ink::Tag(colour),
+                        (ink, _) => ink,
+                    };
+                    let [r, g, b, a] = color(ink, c.opacity);
                     available =
                         script::draw::draw_rect_rt(m, -1, x, y, w, h, 0.0, r, g, b, a).is_some();
                 }
             })
         });
         if !available {
-            break;
-        }
-        placed.push(bounds);
-        if placed.len() == MAX_FALLBACK {
             break;
         }
     }
@@ -1521,5 +1682,126 @@ mod tests {
         let c = Plate::new("Bobby", "17", 0.61, 0.61, 16.0 / 9.0, far_scale).bounds();
         assert!(overlaps(a, b));
         assert!(!overlaps(a, c));
+    }
+
+    fn label_at(x: f32, y: f32, distance: f32, text: &str) -> LabelTag {
+        LabelTag {
+            distance,
+            x,
+            y,
+            text: text.to_owned(),
+            range: 10.0,
+            style: crate::labels::Style::default(),
+        }
+    }
+
+    fn cost(chosen: &[Chosen]) -> usize {
+        chosen.iter().map(|c| rect_count(&c.label, &c.badge)).sum()
+    }
+
+    fn words(chosen: &[Chosen]) -> Vec<&str> {
+        chosen.iter().map(|c| c.label.as_str()).collect()
+    }
+
+    #[test]
+    fn labels_come_after_the_names_nearest_first_from_one_budget() {
+        let names = [(2.0, 2, 0.30, 0.50, "Troid"), (4.0, 3, 0.70, 0.50, "Bobby")];
+        // The first label is nearer than both names, and still comes last.
+        let labels = [
+            label_at(0.30, 0.90, 1.0, "Door"),
+            label_at(0.50, 0.30, 3.0, "Shop"),
+            label_at(0.50, 0.70, 6.0, "Bank"),
+        ];
+        let chosen = choose(&names, &labels, 30.0, 16.0 / 9.0);
+        assert_eq!(words(&chosen), ["Troid", "Bobby", "Door", "Shop", "Bank"]);
+        assert!(cost(&chosen) <= MAX_DRAW_RECTS);
+        // A label has no number, so no badge is drawn for it.
+        assert!(chosen[2..].iter().all(|c| c.badge.is_empty()));
+        let mut badges = 0;
+        chosen[2]
+            .plate
+            .draw(&chosen[2].label, &chosen[2].badge, |_, _, _, _, ink| {
+                badges += usize::from(matches!(ink, Ink::Badge | Ink::Id));
+            });
+        assert_eq!(badges, 0);
+    }
+
+    #[test]
+    fn a_label_with_no_room_is_skipped_whole_never_cut() {
+        let names = [(2.0, 2, 0.30, 0.50, "Troid"), (4.0, 3, 0.70, 0.50, "Bobby")];
+        let long = "m".repeat(crate::labels::MAX_CHARS);
+        let long = long.as_str();
+        let after_names = choose(&names, &[], 30.0, 16.0 / 9.0);
+        let left = MAX_DRAW_RECTS - cost(&after_names);
+        assert!(
+            rect_count(long, "") > left,
+            "the long label cannot fit: {left} left"
+        );
+        assert!(rect_count("Hi", "") <= left, "a short one can: {left} left");
+        let labels = [
+            label_at(0.50, 0.30, 1.0, long),
+            label_at(0.50, 0.80, 5.0, "Hi"),
+        ];
+        let chosen = choose(&names, &labels, 30.0, 16.0 / 9.0);
+        // The long one is not drawn at all, not drawn shorter; the farther
+        // short one takes the room.
+        assert_eq!(words(&chosen), ["Troid", "Bobby", "Hi"]);
+        assert!(cost(&chosen) <= MAX_DRAW_RECTS);
+    }
+
+    #[test]
+    fn the_names_and_labels_together_never_pass_the_rectangle_budget() {
+        let names = [(2.0, 2, 0.30, 0.50, "mmmmmmmmmmmmmmmm")];
+        let labels: Vec<_> = (0..crate::labels::MAX_SHOWN)
+            .map(|i| {
+                label_at(
+                    0.1 + 0.15 * i as f32,
+                    0.9 - 0.1 * (i % 2) as f32,
+                    i as f32,
+                    "Press E to open this door",
+                )
+            })
+            .collect();
+        let chosen = choose(&names, &labels, 30.0, 16.0 / 9.0);
+        assert!(chosen.len() < 1 + labels.len(), "not all fit");
+        assert!(cost(&chosen) <= MAX_DRAW_RECTS, "{}", cost(&chosen));
+        // Every one drawn is whole.
+        for c in &chosen {
+            let mut drawn = 0;
+            c.plate.draw(&c.label, &c.badge, |_, _, _, _, _| drawn += 1);
+            // A label has no badge to draw: the count is one over, never under.
+            let badge = usize::from(c.badge.is_empty());
+            assert_eq!(drawn + badge, rect_count(&c.label, &c.badge));
+        }
+    }
+
+    #[test]
+    fn a_label_never_covers_a_name() {
+        let names = [(2.0, 2, 0.50, 0.50, "Troid")];
+        let over = [label_at(0.50, 0.50, 1.0, "Door")];
+        assert_eq!(words(&choose(&names, &over, 30.0, 16.0 / 9.0)), ["Troid"]);
+        // Alone, the same label is drawn.
+        assert_eq!(words(&choose(&[], &over, 30.0, 16.0 / 9.0)), ["Door"]);
+        // And two labels at one place: the nearer.
+        let two = [
+            label_at(0.5, 0.5, 1.0, "Near"),
+            label_at(0.5, 0.5, 2.0, "Far"),
+        ];
+        assert_eq!(words(&choose(&[], &two, 30.0, 16.0 / 9.0)), ["Near"]);
+    }
+
+    #[test]
+    fn a_labels_text_is_in_the_fallbacks_letters_and_is_never_empty() {
+        let odd = [label_at(0.5, 0.5, 1.0, "caf\u{e9} \u{4e2d}")];
+        assert_eq!(choose(&[], &odd, 30.0, 16.0 / 9.0)[0].label, "caf? ?");
+        let blank = [label_at(0.5, 0.5, 1.0, "   ")];
+        assert!(choose(&[], &blank, 30.0, 16.0 / 9.0).is_empty());
+    }
+
+    #[test]
+    fn egui_shows_a_labels_letters_and_drops_hidden_marks() {
+        assert_eq!(shown_text("  Press E\u{202e}!\u{0}\n ", 64), "Press E!");
+        assert_eq!(shown_text(&"x".repeat(99), 64).len(), 64);
+        assert_eq!(shown_text("\u{200b}", 64), "");
     }
 }

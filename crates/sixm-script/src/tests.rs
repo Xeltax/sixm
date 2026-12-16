@@ -297,6 +297,62 @@ fn a_handler_may_say_no() {
     assert!(yes && errors.len() == 1, "an error doesn't cancel");
 }
 
+/// `refusal` is `ask` with the reason: the first handler that says no gives it.
+#[test]
+fn a_handler_may_say_no_and_why() {
+    let (vm, _) = vm();
+    let args = [json!(5), json!("hello"), json!(["a"])];
+    assert_eq!(vm.refusal("command", &args), (None, vec![]), "no handler: goes on");
+    vm.load("t", r#"
+        seen = {}
+        on('command', function(from, name, args) seen[#seen + 1] = name .. ':' .. args[1] if name == 'hello' then return false, 'not now' end end)
+        on('command', function() seen[#seen + 1] = 'second' return false, 'later' end)
+        on('command', function() return nil end)
+        on('command', function() return true, 'text without a no' end)
+    "#).unwrap();
+    let (why, errors) = vm.refusal("command", &args);
+    assert_eq!((why.as_deref(), errors.len()), (Some("not now"), 0), "the first reason");
+    assert_eq!(vm.eval("return table.concat(seen, ',')").unwrap(), json!("hello:a,second"), "every handler is asked");
+    // Not a refusal: another name, so only the second handler says no.
+    let (why, _) = vm.refusal("command", &[json!(5), json!("other"), json!(["a"])]);
+    assert_eq!(why.as_deref(), Some("later"));
+}
+
+#[test]
+fn a_refusal_without_text_is_still_a_refusal() {
+    let (vm, _) = vm();
+    vm.load("t", "on('e', function() return false end)").unwrap();
+    assert_eq!(vm.refusal("e", &[]).0.as_deref(), Some(""));
+    for (i, ret) in ["false, 7", "false, nil", "false, {}", "false, true"].iter().enumerate() {
+        vm.load(&format!("u{i}"), &format!("on('f{i}', function() return {ret} end)")).unwrap();
+        assert_eq!(vm.refusal(&format!("f{i}"), &[]).0.as_deref(), Some(""), "{ret}");
+    }
+    // Only `false` is no: nil, 0, "" and a missing return all go on.
+    for (i, ret) in ["nil", "0", "''", "true"].iter().enumerate() {
+        vm.load(&format!("v{i}"), &format!("on('g{i}', function() return {ret} end)")).unwrap();
+        assert_eq!(vm.refusal(&format!("g{i}"), &[]).0, None, "{ret}");
+    }
+    vm.load("w", "on('h', function() end)").unwrap();
+    assert_eq!(vm.refusal("h", &[]).0, None);
+}
+
+#[test]
+fn a_handler_that_fails_or_never_ends_does_not_refuse() {
+    let (vm, _) = vm();
+    vm.load("t", "on('e', function() error('oops') end)").unwrap();
+    let (why, errors) = vm.refusal("e", &[]);
+    assert!(why.is_none() && errors.len() == 1 && errors[0].contains("oops"), "{why:?} {errors:?}");
+    vm.load("u", "on('s', function() while true do end end)").unwrap();
+    let (why, errors) = vm.refusal("s", &[]);
+    assert!(why.is_none() && errors.len() == 1 && errors[0].contains("took longer"), "{why:?} {errors:?}");
+    // A no said before it stays a no, and the resource works after.
+    vm.load("v", "on('t', function() return false, 'stop' end) on('t', function() while true do end end)").unwrap();
+    let (why, errors) = vm.refusal("t", &[]);
+    assert_eq!(why.as_deref(), Some("stop"));
+    assert!(errors.len() == 1 && errors[0].contains("took longer"), "{errors:?}");
+    assert_eq!(vm.eval("return 1 + 1").unwrap(), json!(2));
+}
+
 /// Every script in the repository is source text that loads.
 #[test]
 fn every_script_we_ship_loads() {

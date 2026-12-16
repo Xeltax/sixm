@@ -45,7 +45,7 @@ Before you start, some scripts won't work whatever you do:
 | Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (only `license:`), `DropPlayer`, `IsPlayerAceAllowed` (true for SixM admins) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
-| Text | `chat:addMessage`; help text and notifications come as SixM notices |
+| Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as SixM notices |
 | Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
 
 Some answers are fixed: `GetPlayerPing` is 0, `GetPlayerEndpoint` is empty, a
@@ -58,6 +58,7 @@ nothing: use a page or a notice.
 |---|---|
 | `SetEntityCoords(PlayerPedId(), ...)` | `teleport.to(x, y, z)` in the game |
 | `CreateVehicle` + `TaskWarpPedIntoVehicle` | `spawn_car(player, model)` on the server: it comes in front of them, and everyone sees it |
+| `SetPedIntoVehicle(PlayerPedId(), vehicle, seat)` | `seat.put(car, seat)` in the game: seats are numbered as in FiveM (`-1` the driver), it waits for the car and tries for 20 s |
 | `DeleteEntity(vehicle)` | `remove_object(car)` on the server |
 | `SetPlayerModel` | `skin.set(model)` in the game |
 | `SetPlayerRoutingBucket` | `set_zone(player, n)` on the server |

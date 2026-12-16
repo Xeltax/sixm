@@ -256,34 +256,46 @@ register_command("breaksoon", function()
     end
 end, {restricted=true, help="Announce a break"})
 ```
-
-
-## 9. Inspect the car you are driving
-
+## 9. Keep a car's looks
+`/loaner` from recipe 5, but the new car gets the looks of the one it replaces. The looks are the game's own hashes, read back from the old car with `car_looks`, so none are made up. Both cars must be the same model, as another model does not take every part.
+```toml
+server_scripts = ["server.luau"]
+```
+`server.luau`
+```lua
+local cars, nextTry = {}, {}
+register_command("loaner", function(id)
+    local p = player(id)
+    if not p or not p.pos or now() < (nextTry[id] or 0) then return end
+    nextTry[id] = now() + 10
+    local kept = cars[id] and car_looks(cars[id])
+    if cars[id] then remove_object(cars[id]) end
+    cars[id] = spawn_car(id, "3d45e1e69ec09232")
+    if cars[id] and kept then
+        local ok, why = set_car_looks(cars[id], kept)
+        if not ok then notice(id, "Your looks were not kept: " .. why) end
+    end
+end)
+```
+## 10. Inspect the car you are driving
 In a private test resource, use /servicehood while driving your own parked,
 unlocked test car. The command checks what the game can read and opens or
 shuts the hood. The API will refuse resources that cannot write this car's
 state. A real service job must check the server's locks and permission
 rules before it asks; this example does not provide a public service job.
-
 ~~~toml
 client_scripts = ["client.luau"]
 ~~~
-
 `client.luau`
-
 ~~~lua
 register_command("servicehood", function()
     local doors = car.doors()
     if doors == nil then
         ui.notify("No readable car")
         return
-    end
     local open = false
     for _, door in ipairs(doors) do
         if door == "hood" then open = true end
-    end
     local ok, why = car.door("hood", not open)
     if not ok then ui.notify("Hood not changed: " .. (why or "unavailable")) end
-end)
 ~~~

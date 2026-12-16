@@ -883,6 +883,12 @@ impl RaceCar {
         self.engine = None;
     }
 
+    /// Whether the race has the player's seat (`race.seat` is set): then no
+    /// script's `seat.put` moves them.
+    pub(crate) fn has_car(&self) -> bool {
+        self.car.is_some()
+    }
+
     /// `race.respawn(point, now)`: where a racer who gets out is put back,
     /// in their car, repaired; `now` puts them there at once. None: out of
     /// the car they are put back in it where it is.
@@ -1178,8 +1184,8 @@ impl RaceCar {
         self.engine = None;
         // Not while a move is under way: once it has landed (its car comes
         // as it settles).
-        if crate::world::is_dead(m, me) || crate::tp::seat_waits()
-            || self.seat_tried.is_some_and(|t| now.saturating_duration_since(t) < RECHECK) {
+        let waits = crate::tp::seat_waits();
+        if crate::world::is_dead(m, me) || !crate::seat::may_try(now, self.seat_tried, waits) {
             return;
         }
         self.seat_tried = Some(now);

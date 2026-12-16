@@ -105,6 +105,20 @@ fn queue_notice(id: u32, slot: Slot, mine: bool, warned: &mut bool) -> Option<St
     Some(format!("SixM: the game did not queue car #{id} for local creation."))
 }
 
+/// Whether our car's arrival is said: only after a notice that it was held
+/// up. A car that simply appears is its own answer, and a script that brings
+/// one has its own words for it. The log has every arrival (`spawn_event`).
+fn says_ready(mine: bool, held_up: bool) -> bool {
+    mine && held_up
+}
+
+#[test]
+fn a_car_is_called_ready_only_after_it_was_held_up() {
+    assert!(!says_ready(true, false), "it just appeared");
+    assert!(says_ready(true, true), "the wait is over");
+    assert!(!says_ready(false, true), "another player's");
+}
+
 #[test]
 fn local_queue_warnings_follow_the_grant_not_the_command() {
     let since = Instant::now();
@@ -1154,7 +1168,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         };
         if manual(net) && !l.bound {
             spawn_event(m, *id, net.owner == me, 1, net.model);
-            if net.owner == me { crate::ui::notify(m, &format!("SixM: car #{id} is ready locally."), 3000); }
+            if says_ready(net.owner == me, l.waited || l.unconfirmed || l.queue_notice || l.spot_notice) {
+                crate::ui::notify(m, &format!("SixM: car #{id} is ready locally."), 3000);
+            }
             // flight::kind falls back to Ground on an unanswered query.
             // Require all three negatives before touching a newly bound model.
             use larp_mod_api::{Args, natives as n};

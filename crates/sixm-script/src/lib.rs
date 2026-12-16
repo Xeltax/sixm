@@ -281,6 +281,16 @@ impl Vm {
     fn builtins(&self) -> mlua::Result<()> {
         let lua = &self.lua;
         self.env.raw_set("resource", self.name.clone())?;
+        // Internal to bundled chat and the FiveM compatibility bridge:
+        // validate and canonicalise before counting the same name.
+        self.env.raw_set("__chat_suggestion_name", lua.create_function(|_, value: Value| {
+            let Value::String(value) = value else { return Ok(None) };
+            let Ok(value) = value.to_str() else { return Ok(None) };
+            let name = value.strip_prefix('/').unwrap_or(&value);
+            Ok((!name.is_empty() && name.len() <= 48
+                && !name.bytes().any(|c| c.is_ascii_whitespace() || c.is_ascii_control()))
+                .then(|| name.to_ascii_lowercase()))
+        })?)?;
         let (log, name) = (self.log.clone(), self.name.clone());
         self.env.raw_set(
             "print",
@@ -554,6 +564,17 @@ impl Vm {
         self.guarded(|| Ok(ask_all(&self.handlers, event, &args))).unwrap_or_else(|e| (true, vec![e]))
     }
 
+    /// As `ask`, but also gives why: the text a handler returned after its
+    /// `false` (`return false, "why"`), the first one given. `Some("")` is a
+    /// refusal that gave none (or not text); `None` lets it go on.
+    pub fn refusal(&self, event: &str, args: &[Json]) -> (Option<String>, Vec<String>) {
+        let args = match self.args(None, args) {
+            Ok(a) => a,
+            Err(e) => return (None, vec![e]),
+        };
+        self.guarded(|| Ok(refusal_of(&self.handlers, event, &args))).unwrap_or_else(|e| (None, vec![e]))
+    }
+
     /// Whether the resource listens for local event `event`.
     pub fn handles(&self, event: &str) -> bool {
         matches!(self.handlers.raw_get::<Value>(event), Ok(Value::Table(_)))
@@ -692,16 +713,29 @@ fn call_each<F: FnOnce()>(handlers: &Table, event: &str, args: &MultiValue, mut 
 }
 
 fn ask_all(handlers: &Table, event: &str, args: &MultiValue) -> (bool, Vec<String>) {
-    let Ok(Value::Table(list)) = handlers.raw_get::<Value>(event) else { return (true, Vec::new()) };
-    let (mut go_on, mut errors) = (true, Vec::new());
+    let (refused, errors) = refusal_of(handlers, event, args);
+    (refused.is_none(), errors)
+}
+
+/// Every handler of `event` is asked, so none is skipped because another said no. The reason comes
+/// from the first that refused; a handler's error is not a refusal.
+fn refusal_of(handlers: &Table, event: &str, args: &MultiValue) -> (Option<String>, Vec<String>) {
+    let Ok(Value::Table(list)) = handlers.raw_get::<Value>(event) else { return (None, Vec::new()) };
+    let (mut refused, mut errors) = (None::<String>, Vec::new());
     for f in list.sequence_values::<Function>().flatten() {
-        match f.call::<Value>(args.clone()) {
-            Ok(Value::Boolean(false)) => go_on = false,
+        match f.call::<(Value, Value)>(args.clone()) {
+            Ok((Value::Boolean(false), why)) => {
+                let why = match why {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                refused.get_or_insert(why);
+            }
             Ok(_) => {}
             Err(e) => errors.push(format!("{event}: {}", err(e))),
         }
     }
-    (go_on, errors)
+    (refused, errors)
 }
 
 /// JSON as a Lua value: null is nil, arrays and objects plain tables.

@@ -39,7 +39,10 @@
 //! - events `player_joined(player)`, `player_left(player)`,
 //!   `player_died(player, death)`, `player_respawned(player)`,
 //!   `resource_started(name)`, and `impact(from, impact)` when a player hits,
-//!   shoots or shoves someone else's entity (returning `false` cancels it).
+//!   shoots or shoves someone else's entity (returning `false` cancels it),
+//!   and `command(from, name, args)` when a player runs a command (`return
+//!   false, "why"` refuses it, and they are shown why; the console is never
+//!   asked).
 //!
 //! A command line from a player (`/name args` they typed that no client
 //! script took) runs the resource command `name` with the player as the
@@ -56,7 +59,7 @@ use std::time::{Duration, Instant};
 
 use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
-use mlua::{Lua, Value, Variadic};
+use mlua::{Lua, LuaSerdeExt, Value, Variadic};
 use serde::Deserialize;
 use sixm_script::{Json, Limits, Vm, to_json};
 
@@ -104,6 +107,37 @@ impl Manifest {
             (false, None) => Ok(None),
         }
     }
+}
+
+/// How many characters of a handler's reason for refusing a command the player is shown.
+const MOST_REASON: usize = 200;
+
+#[derive(Default)]
+struct RefusalLog {
+    since: Option<Instant>,
+    logged: u8,
+    suppressed: u64,
+}
+impl RefusalLog {
+    fn note(&mut self, now: Instant) -> (bool, u64) {
+        let mut summary = 0;
+        if self.since.is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1)) {
+            self.since = Some(now);
+            self.logged = 0;
+            summary = std::mem::take(&mut self.suppressed);
+        }
+        let allowed = self.logged < 8;
+        if allowed {
+            self.logged += 1;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+        (allowed, summary)
+    }
+}
+
+fn refusal_text(s: &str, max: usize) -> String {
+    s.trim().chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 fn yes() -> bool {
@@ -260,6 +294,7 @@ struct Host {
     /// Every resource's commands, kept for `commands()`, with the resource
     /// each is from.
     commands: std::rc::Rc<std::cell::RefCell<Vec<(sixm_script::CommandInfo, String)>>>,
+    refusal_log: std::cell::RefCell<RefusalLog>,
 }
 
 /// A path in a manifest: relative, inside the resource.
@@ -531,6 +566,7 @@ impl Host {
             running: BTreeMap::new(),
             later: Default::default(),
             commands: Default::default(),
+            refusal_log: Default::default(),
         }
     }
 
@@ -720,6 +756,36 @@ impl Host {
         go_on
     }
 
+    /// Only the command's owner can veto it. Reasons are single-line.
+    fn refused(&self, owner: &str, vm: &Vm, source: u32, name: &str, args: &[String]) -> Option<String> {
+        if !vm.handles("command") {
+            return None;
+        }
+        let asked = [Json::from(source), Json::from(name), Json::from(args)];
+        let (refused, errors) = vm.refusal("command", &asked);
+        for e in errors {
+            (self.log)(format!("[{owner}] error: {e}"));
+        }
+        refused.map(|reason| {
+            let (allowed, suppressed) = self.refusal_log.borrow_mut().note(Instant::now());
+            if suppressed > 0 {
+                (self.log)(format!("command refusals: {suppressed} log entries suppressed"));
+            }
+            if allowed {
+                let name = refusal_text(name, 64);
+                let owner = refusal_text(owner, 64);
+                (self.log)(format!("[{owner}] refused command /{name}"));
+            }
+            let reason = refusal_text(&reason, MOST_REASON);
+            let why = reason.trim();
+            if why.is_empty() {
+                format!("/{} is not allowed right now", refusal_text(name, 64))
+            } else {
+                why.to_owned()
+            }
+        })
+    }
+
     fn fire_all(&self, event: &str, args: &[Json]) {
         for (name, r) in &self.running {
             for e in r.vm.fire(event, args) {
@@ -739,6 +805,11 @@ impl Host {
             let Some(info) = r.vm.command_info(&name) else { continue };
             if info.restricted && source != 0 && !self.is_admin(source) {
                 return Err(format!("/{name}: only an admin may"));
+            }
+            if source != 0 {
+                if let Some(why) = self.refused(rname, &r.vm, source, &name, &args) {
+                    return Err(why);
+                }
             }
             return match r.vm.command(&name, source, &args, line) {
                 Some(Err(e)) => {
@@ -1035,6 +1106,24 @@ impl Host {
         let h = self.handle.clone();
         vm.function("", "remove_object", move |_, object: u32| Ok(h.remove_object(object)))?;
         let h = self.handle.clone();
+        vm.function("", "set_car_looks", move |lua, (object, looks): (u32, Value)| {
+            let set = lua
+                .from_value::<CarLooks>(looks)
+                .map_err(|_| "give {kit, parts = {{slot, item}, ...}, dirt}, hashes as hex strings")
+                .and_then(CarLooks::checked);
+            Ok(match set.and_then(|set| h.set_car_looks(object, set)) {
+                Ok(_) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
+        let h = self.handle.clone();
+        vm.function("", "car_looks", move |lua, object: u32| {
+            match h.car_looks(object) {
+                Some(looks) => sixm_script::to_lua(lua, &car_looks_json(&looks)),
+                None => Ok(Value::Nil),
+            }
+        })?;
+        let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let h = self.handle.clone();
         vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
@@ -1119,6 +1208,70 @@ impl Host {
         vm.set("SERVER", true)?;
         Ok(())
     }
+}
+
+/// What a script gives `set_car_looks`. Hashes are hex strings, as a script's
+/// number cannot hold every one; `dirt` runs from 0 (clean) to 1, and the
+/// stored dirt stays when it is left out. The kit is needed: a game fits
+/// nothing for a kit that is not the model's own.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CarLooks {
+    kit: Option<String>,
+    parts: Vec<(String, String)>,
+    dirt: Option<f64>,
+}
+
+impl CarLooks {
+    fn checked(self) -> Result<larp_net::proto::VehicleLooks, &'static str> {
+        let hash = |text: &str| {
+            let digits = text.strip_prefix("0x").unwrap_or(text);
+            if digits.is_empty() || digits.len() > 8 {
+                return None;
+            }
+            u32::from_str_radix(digits, 16).ok()
+        };
+        let Some(kit) = self.kit.as_deref().map(hash) else {
+            return Err("a kit is needed");
+        };
+        let Some(kit) = kit else {
+            return Err("a hash is not up to 8 hex digits");
+        };
+        if self.parts.len() > larp_net::MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for (slot, item) in &self.parts {
+            let (Some(slot), Some(item)) = (hash(slot), hash(item)) else {
+                return Err("a hash is not up to 8 hex digits");
+            };
+            parts.push((slot, item));
+        }
+        let dirt = match self.dirt {
+            Some(d) if (0.0..=1.0).contains(&d) => Some((d * 255.0).round() as u8),
+            Some(_) => return Err("dirt is a number from 0 to 1"),
+            None => None,
+        };
+        Ok(larp_net::proto::VehicleLooks {
+            kit,
+            parts,
+            dirt_level: dirt,
+            ..Default::default()
+        })
+    }
+}
+
+/// The looks `car_looks` hands a script, in the shape `set_car_looks` takes.
+fn car_looks_json(looks: &larp_net::proto::VehicleLooks) -> Json {
+    let hex = |v: u32| Json::from(format!("{v:x}"));
+    let mut out = serde_json::json!({
+        "kit": hex(looks.kit),
+        "parts": looks.parts.iter().map(|&(slot, item)| Json::from(vec![hex(slot), hex(item)])).collect::<Vec<_>>(),
+    });
+    if let Some(dirt) = looks.dirt_level {
+        out["dirt"] = Json::from(f64::from(dirt) / 255.0);
+    }
+    out
 }
 
 /// `world.set_traffic` and `world.set_people`: true, or false and why.

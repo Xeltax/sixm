@@ -740,6 +740,10 @@ impl LocalVehicleLooksTracker {
     ///   author whose copy may have been recreated stock), start reconciling:
     ///   nothing is sent until the copy fully holds them. Who sent the stored
     ///   version does not matter.
+    /// - So do stored looks that are not what we sent but are as new as it
+    ///   (a server script set them): they win over a reading of ours, a
+    ///   revision still waiting to be sent, and a copy that gave up on older
+    ///   stored looks. A newer set while reconciling replaces the target.
     pub fn sync_baseline(&mut self, object_id: u32, model: u64, baseline: Option<&VehicleLooks>) {
         let Some(base) = baseline else { return };
         if self
@@ -750,11 +754,25 @@ impl LocalVehicleLooksTracker {
             self.unconfirmed = None;
         }
         let seen = self.versions.entry(object_id).or_insert(0);
-        if base.version > *seen {
+        let fresh = base.version > *seen;
+        if fresh {
             *seen = base.version;
         }
         let no_reference = self.last_sent_canon.is_none() && self.unconfirmed.is_none();
-        if no_reference && base.model == model && self.handover == Handover::Clear {
+        let set_over_ours = self.last_sent_wire.as_ref().is_some_and(|sent| {
+            sent.model == base.model && base.version >= sent.version && sent != base
+        });
+        let start = match self.handover {
+            Handover::Clear => no_reference || set_over_ours,
+            Handover::Held => fresh,
+            Handover::Reconciling => {
+                if fresh && base.model == model {
+                    self.reconcile.accept(0, base);
+                }
+                false
+            }
+        };
+        if start && base.model == model {
             self.handover = Handover::Reconciling;
             self.reconcile = RemoteVehicleLooksState::default();
             self.reconcile.accept(0, base);
@@ -1939,6 +1957,158 @@ mod tests {
             .observe(id, model + 1, &partial, t0)
             .expect("its own car");
         assert_eq!(own.version, 6);
+    }
+
+    #[test]
+    fn looks_a_script_sets_win_over_the_owners_own_readings_and_unsent_edits() {
+        let t0 = Instant::now();
+        let id = 9;
+        let model = 0xC09;
+        let mut owner = LocalVehicleLooksTracker::default();
+        let first = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+        let v1 = owner
+            .observe(id, model, &first, t0)
+            .expect("the first reading is sent");
+        // The server's echo of our own send is no one else's set.
+        owner.sync_baseline(id, model, Some(&v1));
+        assert!(!owner.reconciling() && !owner.held());
+        let edited = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB2)])
+        };
+        let later = t0 + Duration::from_secs(5);
+        assert!(
+            owner.observe(id, model, &edited, later).is_none(),
+            "an edit waits out its debounce"
+        );
+
+        // A script sets other looks, the next version.
+        let set = VehicleLooks {
+            version: 2,
+            model,
+            ..make_looks(0x55, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1)])
+        };
+        owner.sync_baseline(id, model, Some(&set));
+        assert!(owner.reconciling());
+        // Nothing of ours is sent while the copy is brought to it, not even the edit that waited.
+        let at = later + VEHICLE_LOOKS_DEBOUNCE;
+        assert!(owner.observe(id, model, &edited, at).is_none());
+        assert_eq!(owner.take_send(at, |_| true), None);
+        assert_eq!(owner.take_newcomer_resend(at, |_| true), None);
+        assert!(!owner.poll_due(Some(id), at));
+
+        // Once the copy holds them, they are the reference: no send for them.
+        let held = VehicleLooks {
+            model,
+            ..set.clone()
+        };
+        owner.finish_handover(id, Some(&held), at);
+        assert!(!owner.reconciling() && !owner.held());
+        let after = at + Duration::from_secs(3);
+        assert!(owner.observe(id, model, &held, after).is_none());
+        assert_eq!(owner.take_send(after, |_| true), None);
+        // The owner's next real change is a revision above the script's.
+        assert!(owner.observe(id, model, &edited, after).is_none());
+        let v3 = owner
+            .observe(id, model, &edited, after + VEHICLE_LOOKS_DEBOUNCE)
+            .expect("a change after it is sent");
+        assert_eq!(v3.version, 3);
+    }
+
+    #[test]
+    fn a_revision_waiting_for_the_server_gives_way_to_a_set_of_the_same_or_a_newer_version() {
+        let t0 = Instant::now();
+        let id = 9;
+        let model = 0xC09;
+        let ours = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+        let set_at = |version, item| VehicleLooks {
+            version,
+            model,
+            ..make_looks(0x55, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, item)])
+        };
+
+        // The server held a script's v1 when ours (also v1) was sent: it keeps its own.
+        let mut owner = LocalVehicleLooksTracker::default();
+        let wire = owner.observe(id, model, &ours, t0).unwrap();
+        assert_eq!(wire.version, 1);
+        owner.sync_baseline(id, model, Some(&set_at(1, 0xA1)));
+        assert!(owner.reconciling());
+        assert_eq!(
+            owner.take_send(t0 + Duration::from_secs(9), |_| true),
+            None,
+            "the unsent revision is dropped"
+        );
+
+        // An older stored version, while a newer revision of ours waits, is only the server being behind.
+        let mut owner = LocalVehicleLooksTracker::new(VEHICLE_LOOKS_POLL_INTERVAL, Duration::ZERO);
+        let v1 = owner.observe(id, model, &ours, t0).unwrap();
+        owner.sync_baseline(id, model, Some(&v1));
+        let changed = VehicleLooks {
+            model,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB2)])
+        };
+        let v2 = owner
+            .observe(id, model, &changed, t0)
+            .expect("sent at once without a debounce");
+        assert_eq!(v2.version, 2);
+        owner.sync_baseline(id, model, Some(&set_at(1, 0xA1)));
+        assert!(!owner.reconciling());
+        // A set that took the same version as the one waiting is the one the server kept.
+        owner.sync_baseline(id, model, Some(&set_at(2, 0xA1)));
+        assert!(owner.reconciling());
+    }
+
+    #[test]
+    fn a_newer_set_replaces_what_a_copy_is_brought_to_and_ends_a_give_up() {
+        let t0 = Instant::now();
+        let id = 9;
+        let model = 0xC09;
+        let set_at = |version, item| VehicleLooks {
+            version,
+            model,
+            ..make_looks(0x55, 0, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, item)])
+        };
+        let mut owner = LocalVehicleLooksTracker::default();
+        owner.sync_baseline(id, model, Some(&set_at(5, 0xA1)));
+        assert!(owner.reconciling());
+        // Another set arrives before the copy has taken the first.
+        owner.sync_baseline(id, model, Some(&set_at(6, 0xA2)));
+        assert_eq!(
+            owner
+                .reconcile
+                .desired()
+                .map(|l| (l.version, l.parts.clone())),
+            Some((6, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA2)]))
+        );
+        // The same version again changes nothing.
+        owner.sync_baseline(id, model, Some(&set_at(6, 0xA3)));
+        assert_eq!(owner.reconcile.desired().map(|l| l.version), Some(6));
+        assert_eq!(owner.reconcile.desired().map(|l| l.parts[0].1), Some(0xA2));
+
+        // A copy that gave up on one set tries the next.
+        owner.finish_handover(id, None, t0);
+        assert!(owner.held());
+        owner.sync_baseline(id, model, Some(&set_at(6, 0xA2)));
+        assert!(owner.held());
+        owner.sync_baseline(id, model, Some(&set_at(7, 0xA4)));
+        assert!(owner.reconciling());
+        assert_eq!(owner.reconcile.desired().map(|l| l.version), Some(7));
+
+        // Looks of another model are no set for this car.
+        let mut npc = LocalVehicleLooksTracker::default();
+        let own = VehicleLooks {
+            model: model + 1,
+            ..make_looks(0x77, 0x88, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1)])
+        };
+        npc.observe(id, model + 1, &own, t0).unwrap();
+        npc.sync_baseline(id, model + 1, Some(&set_at(9, 0xA1)));
+        assert!(!npc.reconciling());
     }
 
     #[test]

@@ -83,7 +83,8 @@ def api_functions():
     vm = read("crates/sixm-script/src/lib.rs")
     for table, prefix in (("self.env", ""), ("net", "net."), ("json", "json.")):
         for name in re.findall(re.escape(table) + r'\.raw_set\(\s*"(\w+)"\s*,\s*lua\.create_function', vm):
-            names.add(prefix + name)
+            if not name.startswith("__"):  # internal helpers, e.g. __chat_suggestion_name
+                names.add(prefix + name)
     for pair in re.findall(r'for \(name, repeat\) in (\[[^\]]+\])', vm):
         names.update(strings(pair))
 

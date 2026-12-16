@@ -602,6 +602,73 @@ impl NetObject {
         self.looks = Some(looks);
         LooksCacheResult::Updated
     }
+
+    /// Replaces the looks of this car with `set` (a script's: its version and
+    /// model are ignored) and returns the version now stored. Setting what is
+    /// already stored changes nothing, and dirt left out stays as stored.
+    /// Refuses what a client could not send: not a car, no kit (a game fits nothing for a kit that is not the
+    /// model's own), too many parts, a part with no slot or item, a slot or
+    /// an item twice, or nothing at all. The preset is not a script's to set:
+    /// no game applies one from remote data, so what is stored stays.
+    pub(crate) fn set_looks(&mut self, set: VehicleLooks) -> Result<u32, &'static str> {
+        if self.kind != ObjectKind::Vehicle || self.street.is_some() {
+            return Err("not a car");
+        }
+        if set.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
+        let bad = |v: u32| v == 0 || v == u32::MAX;
+        if set.kit == u32::MAX || set.parts.iter().any(|&(slot, item)| bad(slot) || bad(item)) {
+            return Err("a hash is not valid");
+        }
+        if set.kit == 0 {
+            return Err("a kit is needed");
+        }
+        let mut items: Vec<u32> = set.parts.iter().map(|p| p.1).collect();
+        items.sort_unstable();
+        if items.windows(2).any(|w| w[0] == w[1]) {
+            return Err("an item is listed twice");
+        }
+        let mut slots: Vec<u32> = set.parts.iter().map(|p| p.0).collect();
+        slots.sort_unstable();
+        if slots.windows(2).any(|w| w[0] == w[1]) {
+            return Err("a slot is listed twice");
+        }
+        let prev = self.looks.as_ref().map_or(0, |l| l.version);
+        let last = self.looks.as_ref().filter(|l| l.kit == set.kit);
+        let mut parts = set.parts;
+        if let Some(last) = last {
+            parts.extend(last.parts.iter().copied().filter(|(slot, item)| {
+                slots.binary_search(slot).is_err() && items.binary_search(item).is_err()
+            }));
+        }
+        if parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
+        // A set that gives no dirt leaves the stored dirt as it is.
+        let dirt_level = set.dirt_level.or(self.looks.as_ref().and_then(|l| l.dirt_level));
+        let looks = VehicleLooks {
+            version: prev.max(1),
+            model: self.model,
+            preset: self.looks.as_ref().map_or(0, |l| l.preset),
+            kit: set.kit,
+            parts,
+            parts_complete: last.is_none_or(|l| l.parts_complete),
+            extras_mask: last.and_then(|l| l.extras_mask),
+            dirt_level,
+        };
+        let Some(canon) = looks.checked() else {
+            return Err("no looks given");
+        };
+        if self.looks.as_ref().is_some_and(|l| *l == canon) {
+            return Ok(prev);
+        }
+        let version = prev.checked_add(1).ok_or("looks can not change again")?;
+        match self.cache_looks(self.owner, VehicleLooks { version, ..canon }) {
+            LooksCacheResult::Updated => Ok(version),
+            _ => Err("no looks given"),
+        }
+    }
 }
 
 
@@ -2227,6 +2294,123 @@ mod vehicle_paint_tests {
         struct LegacyObject { id: u32, owner: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32 }
         let legacy: LegacyObject = serde_json::from_value(sent).unwrap();
         assert_eq!((legacy.id, legacy.owner, legacy.kind, legacy.model, legacy.pos, legacy.heading), (8, 3, ObjectKind::Vehicle, 77, [0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn a_scripts_looks_are_checked_versioned_and_stored_for_the_owner() {
+        let car = || -> NetObject {
+            serde_json::from_str(
+                r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#,
+            )
+            .unwrap()
+        };
+        let set = |kit: u32, parts: Vec<(u32, u32)>| VehicleLooks {
+            kit,
+            parts,
+            ..VehicleLooks::default()
+        };
+        let mut o = car();
+        assert_eq!(
+            o.set_looks(set(5, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x10)])),
+            Ok(1)
+        );
+        let stored = o.looks.clone().unwrap();
+        assert_eq!(
+            (
+                stored.version,
+                stored.model,
+                stored.kit,
+                stored.parts_complete
+            ),
+            (1, 77, 5, true)
+        );
+        // The same again changes nothing; any other change is the next version.
+        assert_eq!(
+            o.set_looks(set(5, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x10)])),
+            Ok(1)
+        );
+        assert_eq!(o.looks, Some(stored));
+        assert_eq!(
+            o.set_looks(set(5, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x11)])),
+            Ok(2)
+        );
+        // The script's version and model are not trusted; dirt is kept.
+        let sneaky = VehicleLooks {
+            version: 40,
+            model: 99,
+            dirt_level: Some(200),
+            ..set(5, vec![(1, 2)])
+        };
+        assert_eq!(o.set_looks(sneaky), Ok(3));
+        let stored = o.looks.as_ref().unwrap();
+        assert_eq!(
+            (stored.version, stored.model, stored.dirt_level),
+            (3, 77, Some(200))
+        );
+
+        // What a game would not have sent is refused, and nothing changes.
+        let before = o.looks.clone();
+        let many = (1..=MAX_VEHICLE_LOOKS_PARTS as u32 + 1)
+            .map(|i| (i, i))
+            .collect();
+        for (bad, why) in [
+            (set(5, many), "too many parts"),
+            (set(5, vec![(0, 1)]), "a hash is not valid"),
+            (set(5, vec![(1, u32::MAX)]), "a hash is not valid"),
+            (set(u32::MAX, vec![(1, 2)]), "a hash is not valid"),
+            (set(5, vec![(1, 7), (2, 7)]), "an item is listed twice"),
+            (set(5, vec![(1, 7), (1, 8)]), "a slot is listed twice"),
+            (set(0, vec![(1, 2)]), "a kit is needed"),
+            (set(0, vec![]), "a kit is needed"),
+        ] {
+            assert_eq!(o.set_looks(bad), Err(why));
+        }
+        assert_eq!(o.looks, before);
+        let full = (1..=MAX_VEHICLE_LOOKS_PARTS as u32)
+            .map(|i| (i, i))
+            .collect();
+        assert_eq!(o.set_looks(set(5, full)), Ok(4));
+        // A set with no dirt leaves the stored dirt as it is, and then the same set is no revision.
+        assert_eq!(o.looks.as_ref().and_then(|l| l.dirt_level), Some(200));
+        let again = o.looks.clone();
+        let full = (1..=MAX_VEHICLE_LOOKS_PARTS as u32).map(|i| (i, i)).collect();
+        assert_eq!(o.set_looks(set(5, full)), Ok(4));
+        assert_eq!(o.looks, again);
+        // The preset a car was read with stays, so a set of the same looks is no new revision.
+        let mut read = car();
+        read.looks = Some(VehicleLooks { version: 3, model: 77, kit: 5, preset: 9, parts: vec![(1, 2)], ..VehicleLooks::default() });
+        assert_eq!(read.set_looks(set(5, vec![(1, 2)])), Ok(3));
+        assert_eq!(read.looks.as_ref().map(|l| l.preset), Some(9));
+
+        let old = read.looks.as_mut().unwrap();
+        old.parts_complete = false;
+        old.parts = vec![(1, 2), (3, 4), (5, 6)];
+        assert_eq!(read.set_looks(set(5, vec![(3, 8)])), Ok(4));
+        let kept = read.looks.as_ref().unwrap();
+        assert_eq!(kept.parts, [(1, 2), (3, 8), (5, 6)]);
+        assert!(!kept.parts_complete);
+        assert_eq!(read.set_looks(set(5, vec![(7, 8)])), Ok(5));
+        assert_eq!(read.looks.as_ref().unwrap().parts, [(1, 2), (5, 6), (7, 8)]);
+
+        // Only a car a game runs: a person, and ambient traffic.
+        let mut ped = car();
+        ped.kind = ObjectKind::Ped;
+        assert_eq!(ped.set_looks(set(5, vec![(1, 2)])), Err("not a car"));
+        let mut street = car();
+        street.street = Some((2, 1, 1));
+        assert_eq!(street.set_looks(set(5, vec![(1, 2)])), Err("not a car"));
+        // The last version cannot be passed.
+        let mut worn = car();
+        worn.looks = Some(VehicleLooks {
+            version: u32::MAX,
+            model: 77,
+            kit: 1,
+            ..VehicleLooks::default()
+        });
+        assert_eq!(
+            worn.set_looks(set(5, vec![(1, 2)])),
+            Err("looks can not change again")
+        );
     }
 
     #[test]

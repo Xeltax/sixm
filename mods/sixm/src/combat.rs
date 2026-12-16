@@ -322,6 +322,11 @@ pub fn hold(m: &Mod, owner: &str, on: bool) -> bool {
     true
 }
 
+/// Whether any resource's `health.hold` keeps our player down now.
+pub fn held() -> bool {
+    combat().holds.any()
+}
+
 /// A resource stopped, failed to start, or unloaded: its hold goes.
 pub fn release_hold(owner: &str) {
     combat().holds.release(owner);

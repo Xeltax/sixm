@@ -72,6 +72,12 @@ fn vm(server: bool, info: &Info) -> (Vm, Said) {
         Ok(())
     })
     .unwrap();
+    let s = said.clone();
+    vm.function("__fivem", "others_except", move |lua, (except, name, args): (String, String, Variadic<Value>)| {
+        s.borrow_mut().push((format!("except {except} {name}"), to_json(lua, args)?));
+        Ok(())
+    })
+    .unwrap();
     vm.enable_fivem(info).unwrap();
     (vm, said)
 }
@@ -341,6 +347,82 @@ fn a_caught_time_limit_gives_no_more_time() {
     let start = Instant::now();
     assert!(vm.load("t", "while true do pcall(function() while true do end end) end").is_err());
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+/// The chat suggestions a resource passed on, in order, of `said`.
+fn suggested(said: &Said, event: &str) -> Vec<Json> {
+    let name = format!("others {event}");
+    said.borrow().iter().filter(|(n, _)| *n == name).map(|(_, a)| a[0].clone()).collect()
+}
+
+#[test]
+fn chat_suggestions_are_passed_on_and_taken_back_when_the_resource_stops() {
+    let (vm, said) = vm(false, &Info::default());
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        TriggerEvent("chat:addSuggestion", "/heal", "revive", { { name = "id" } })
+        TriggerEvent("chat:addSuggestion", "heal", "again")
+        TriggerEvent("chat:addSuggestion", "/gone", "x")
+        TriggerEvent("chat:removeSuggestion", "/gone")
+        TriggerEvent("chat:removeSuggestion", "/never-added")
+        -- Unusable names still reach ordinary listeners, not chat.
+        TriggerEvent("chat:addSuggestion", "")
+        TriggerEvent("chat:addSuggestion", 5)
+        TriggerEvent("chat:addSuggestion", string.rep("x", 49))
+        "#,
+    )
+    .unwrap();
+    // Ordinary events preserve the args, and the same canonical name
+    // counts once for stopping even if the script used two spellings.
+    assert_eq!(suggested(&said, "chat:addSuggestion"), [json!("/heal"), json!("heal"), json!("/gone")]);
+    assert_eq!(suggested(&said, "chat:removeSuggestion"), [json!("/gone"), json!("/never-added")]);
+    let invalid = said.borrow().iter()
+        .filter(|(n, _)| n == "except chat chat:addSuggestion").count();
+    assert_eq!(invalid, 3);
+    said.borrow_mut().clear();
+    assert!(vm.fire("resource_stopping", &[]).is_empty());
+    let mut back = suggested(&said, "chat:removeSuggestion");
+    back.sort_by_key(|n| n.as_str().unwrap().to_owned());
+    assert_eq!(back, [json!("heal")], "what was removed before is not removed again");
+}
+
+#[test]
+fn a_resource_passes_on_no_more_than_256_chat_suggestions_at_a_time() {
+    let (vm, said) = vm(false, &Info::default());
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        for i = 1, 300 do TriggerEvent("chat:addSuggestion", "c" .. i, "x") end
+        -- Every frame for hours: the same ones again add nothing.
+        for _ = 1, 50 do for i = 1, 300 do TriggerEvent("chat:addSuggestion", "c" .. i, "x") end end
+        "#,
+    )
+    .unwrap();
+    let passed = suggested(&said, "chat:addSuggestion");
+    // 256 new ones, then each of the 256 again 50 times; none of the 44 over.
+    assert_eq!(passed.len(), 256 + 50 * 256);
+    assert!(!passed.contains(&json!("c257")));
+    assert!(said.borrow().iter().any(|(n, args)| n == "except chat chat:addSuggestion"
+        && args.first() == Some(&json!("c257"))));
+    // Taking one back frees a place.
+    vm.load_fivem("d.lua", r#"TriggerEvent("chat:removeSuggestion", "c1"); TriggerEvent("chat:addSuggestion", "c300", "x")"#).unwrap();
+    assert_eq!(suggested(&said, "chat:addSuggestion").last(), Some(&json!("c300")));
+    said.borrow_mut().clear();
+    assert!(vm.fire("resource_stopping", &[]).is_empty());
+    assert_eq!(suggested(&said, "chat:removeSuggestion").len(), 256, "all it had, and no more");
+}
+
+#[test]
+fn a_server_resource_keeps_no_chat_suggestions_for_the_games() {
+    // On the server the event only reaches the other server scripts, as any
+    // other event does; there is nothing on a player's game to take back.
+    let (vm, said) = vm(true, &Info::default());
+    vm.load_fivem("s.lua", r#"TriggerEvent("chat:addSuggestion", "/heal", "revive")"#).unwrap();
+    assert_eq!(suggested(&said, "chat:addSuggestion"), [json!("/heal")]);
+    said.borrow_mut().clear();
+    assert!(vm.fire("resource_stopping", &[]).is_empty());
+    assert!(suggested(&said, "chat:removeSuggestion").is_empty());
 }
 
 #[test]

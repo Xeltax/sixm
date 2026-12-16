@@ -388,10 +388,41 @@ local function chat_line(name, ...)
 end
 local CHAT = { ["chat:addMessage"] = true, chatMessage = true }
 
+-- The chat box's command suggestions this resource gave, so they can be
+-- taken back when it stops: the chat cannot tell which resource sent one.
+-- A resource has up to SUGGESTED_MOST at a time; past that its new ones are
+-- not passed on, as the chat box keeps no more than that either.
+local SUGGESTED_MOST = 256
+local suggestion_name = __chat_suggestion_name
+local suggested, suggested_count = {}, 0
+local function suggestion(name, a)
+    a = suggestion_name(a)
+    if a == nil then return false end
+    if name == "chat:removeSuggestion" then
+        if suggested[a] then
+            suggested[a] = nil
+            suggested_count -= 1
+        end
+    elseif not suggested[a] then
+        if suggested_count >= SUGGESTED_MOST then return false end
+        suggested[a] = true
+        suggested_count += 1
+    end
+    return true
+end
+
 local function dispatch(name, ...)
     run(name, source, ...)
     if CHAT[name] and not SIDE_SERVER then
         host.others("chat:add", chat_line(name, ...))
+    elseif (name == "chat:addSuggestion" or name == "chat:removeSuggestion") and not SIDE_SERVER then
+        if suggestion(name, (...)) then
+            host.others(name, cleaned(...))
+        else
+            -- The chat cap bounds only what chat consumes. The same
+            -- event is still delivered once to every other listener.
+            host.others_except("chat", name, cleaned(...))
+        end
     else
         host.others(name, cleaned(...))
     end
@@ -596,6 +627,7 @@ sixm_on("resource_started", function(name)
     if not SIDE_SERVER then run("playerSpawned", source, {}) end
 end)
 sixm_on("resource_stopping", function()
+    for name in next, suggested do host.others("chat:removeSuggestion", name) end
     run("onResourceStop", source, me_name)
     run(if SIDE_SERVER then "onServerResourceStop" else "onClientResourceStop", source, me_name)
 end)
