@@ -6135,6 +6135,26 @@ mod input_tests {
     }
 
     #[test]
+    fn turning_people_doesnt_keep_the_ones_before_them_longer() {
+        use crate::race_organizers::{Organizers, Placed, Want};
+        use std::collections::BTreeMap;
+        let m = larp_mod_api::Mod::new(&bare_host::API, "turn-test").unwrap();
+        let want = |x, heading| Want { at: [x, 0.0, 0.0], heading, model: 5, preset: None, dressed: false, look: Some(1) };
+        let race = Organizers::default();
+        let mut placed = Placed::default();
+        let mut turn = |placed: &mut Placed, w| {
+            placed.tick(&m, &race, &BTreeMap::from([("shop".to_owned(), vec![w])]), &BTreeMap::new(), |_| true);
+            placed.waiting_until("shop")
+        };
+        placed.stand("shop", want(0.0, 0.0), larp_mod_api::Guid { low: 41, high: 1 });
+        let first = turn(&mut placed, want(1.0, 0.0));
+        assert_eq!(first.len(), 1, "in sight until the next one is");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(turn(&mut placed, want(1.0, 90.0)), first, "only turned");
+        assert!(turn(&mut placed, want(2.0, 90.0)) > first, "someone else is asked for");
+    }
+
+    #[test]
     fn someone_made_to_measure_still_on_the_way_is_handed_on_at_unload() {
         use crate::race_organizers::{Organizers, Pending, Placed, Want};
         use std::collections::{BTreeMap, HashSet};

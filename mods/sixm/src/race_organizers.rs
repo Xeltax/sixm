@@ -59,8 +59,10 @@ const RETRY_PROMPT: Duration = Duration::from_secs(2);
 /// while they go on: then it shows, dressed or not.
 const VEIL_FOR: Duration = Duration::from_secs(10);
 /// The longest a person no longer asked for stays in sight while the people
-/// asked for instead are on their way.
+/// asked for instead are on their way, and the longest in all when others
+/// still are asked for meanwhile.
 const NEXT_FOR: Duration = Duration::from_secs(8);
+const NEXT_AT_MOST: Duration = Duration::from_secs(30);
 
 /// One organizer the script asked for: where, facing which way (degrees,
 /// 0 north, counter-clockwise), and who.
@@ -257,12 +259,30 @@ impl Organizer {
 /// way (looked for until `FIND_FOR`), or found then (removed once `SETTLE`
 /// has passed since, unless another part of sixm has them by then). `touched`:
 /// they stood as an organizer, so there is something of ours to undo.
-/// `waits`: it was in sight when its set changed, since then, and stays in
-/// sight while the people asked for instead come (see [`stays`]); `hidden`:
+/// `waits`: it was in sight when its set changed, and stays in sight while the
+/// people asked for instead come (see [`stays`]); `hidden`:
 /// taken out of sight, to be removed.
 enum Orphan {
     Asked { want: Want, before: HashSet<Guid>, since: Instant, request: Option<u64> },
-    Found { ped: Guid, found: Instant, touched: bool, waits: Option<Instant>, hidden: bool },
+    Found { ped: Guid, found: Instant, touched: bool, waits: Option<Waits>, hidden: bool },
+}
+
+/// How long one in sight waits for those asked for instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Waits {
+    since: Instant,
+    until: Instant,
+}
+
+impl Waits {
+    fn from(now: Instant) -> Waits {
+        Waits { since: now, until: now + NEXT_FOR }
+    }
+
+    /// Someone else is asked for: their time begins again, but not for ever.
+    fn renewed(self, now: Instant) -> Waits {
+        Waits { until: (now + NEXT_FOR).min(self.since + NEXT_AT_MOST), ..self }
+    }
 }
 
 /// A person in a look made to measure who was asked of the game and hadn't
@@ -281,7 +301,7 @@ impl Orphan {
     fn waiting(self) -> Orphan {
         match self {
             Orphan::Found { ped, found, touched, hidden, .. } => {
-                Orphan::Found { ped, found, touched, waits: Some(Instant::now()), hidden }
+                Orphan::Found { ped, found, touched, waits: Some(Waits::from(Instant::now())), hidden }
             }
             asked => asked,
         }
@@ -299,13 +319,13 @@ fn leave(want: Want, state: State) -> Option<Orphan> {
     }
 }
 
-/// Whether a person no longer asked for, in sight since its set changed at
-/// `waits`, stays in sight now: while the people asked for instead are still
-/// `coming`, for at most [`NEXT_FOR`]. Then it goes the moment they show, so
+/// Whether a person no longer asked for, in sight when its set changed, stays
+/// in sight now: while the people asked for instead are still `coming`, for
+/// as long as it `waits`. Then it goes the moment they show, so
 /// the old and the new never stand there together, and nobody is left with an
 /// empty spot while the new one is made and dressed.
-fn stays(waits: Option<Instant>, coming: bool, now: Instant) -> bool {
-    waits.is_some_and(|at| coming && now.saturating_duration_since(at) < NEXT_FOR)
+fn stays(waits: Option<Waits>, coming: bool, now: Instant) -> bool {
+    waits.is_some_and(|w| coming && now < w.until)
 }
 
 /// What to do with a person taken for an organizer.
@@ -394,15 +414,18 @@ impl Organizers {
         // In the order asked for, as the script numbers them: those no longer
         // asked for go, new ones join. A press is the script's number for
         // one, so one from before a change is dropped.
+        let others = want.iter().any(|w| !self.list.iter().any(|o| o.want.same_person(w)));
         let (list, gone, changed) = arrange(std::mem::take(&mut self.list), want);
         self.list = list;
         if changed {
             self.pressed = None;
+        }
+        if others {
             // Others are asked for again before the last ones came: who is in
-            // sight waits for these now, however often that happens.
+            // sight waits for these now. Not for one only turned.
             for o in &mut self.orphans {
-                if let Orphan::Found { waits: Some(since), .. } = o {
-                    *since = Instant::now();
+                if let Orphan::Found { waits: Some(w), .. } = o {
+                    *w = w.renewed(Instant::now());
                 }
             }
         }
@@ -464,9 +487,8 @@ impl Organizers {
                     }
                     State::Here { ped, since, held: held || since.elapsed() >= SETTLE }
                 }
-                State::Away if gap <= NEAR && !asking => match ask(m, &o.want) {
+                State::Away if gap <= NEAR && !asking => match ask(m, &o.want).holding(&mut asking, crate::tailor::asking) {
                     Ask::Asked(before, request) => {
-                        asking = true;
                         if request.is_some() {
                             // The two would push each other off the spot.
                             self.orphans.iter().for_each(|o| step_aside(m, o));
@@ -1240,6 +1262,18 @@ enum Ask {
     Refused(&'static str),
 }
 
+impl Ask {
+    /// Notes in `asking` whether the game has a request in flight after this:
+    /// this one, or for a look still to come, that of its `helper`.
+    fn holding(self, asking: &mut bool, helper: impl FnOnce() -> bool) -> Ask {
+        *asking = match self {
+            Ask::Asked(..) => true,
+            Ask::Loading | Ask::Refused(_) => helper(),
+        };
+        self
+    }
+}
+
 /// The model loaded, the peds here noted, and the ped asked for. A model
 /// that is not one is refused before it is requested, so a script's wrong
 /// hash costs one call every few seconds, not every frame.
@@ -1247,14 +1281,15 @@ fn ask(m: &Mod, w: &Want) -> Ask {
     let at = Vector3::new(w.at[0], w.at[1], w.at[2]);
     // A look made to measure may not be ready, or not be one.
     let (mut look, mut request) = (None, None);
+    let people = std::cell::Cell::new(0);
     let asked = choose(
         world::model_validity(m, w.model),
         || m.call(larp_mod_api::natives::IS_MODEL_A_PED, &larp_mod_api::Args::new().u64(w.model)).map(|r| r.bool()),
         || world::load_model(m, w.model),
-        crate::pool::ped_snapshot,
+        || crate::pool::ped_snapshot().inspect(|all| people.set(all.len())),
         || match w.look {
             None => world::request_ped_with_preset(m, w.model, at, w.heading, w.preset).0,
-            Some(key) => match crate::tailor::step(m, w.model, key, at) {
+            Some(key) => match crate::tailor::step(m, w.model, key, at, people.get()) {
                 crate::tailor::Step::Ready(number, name) => {
                     let asked = world::request_ped_made(m, w.model, at, w.heading, name);
                     if asked {
@@ -1479,6 +1514,12 @@ impl Placed {
         self.by_owner.entry(owner.to_owned()).or_default().list.push(o);
     }
 
+    /// Until when each of `owner`'s people no longer asked for waits for others.
+    pub(crate) fn waiting_until(&self, owner: &str) -> Vec<Instant> {
+        let until = |o: &Orphan| if let Orphan::Found { waits: Some(w), .. } = o { Some(w.until) } else { None };
+        self.by_owner.get(owner).map_or(Vec::new(), |s| s.orphans.iter().filter_map(until).collect())
+    }
+
     /// How many of `owner`'s people stand, and how many are on their way to
     /// being removed.
     pub(crate) fn counts(&self, owner: &str) -> (usize, usize) {
@@ -1685,11 +1726,38 @@ mod tests {
     #[test]
     fn a_person_in_sight_stays_only_while_the_new_ones_come_and_not_for_long() {
         let now = Instant::now();
-        let changed = now - Duration::from_secs(2);
+        let changed = Waits::from(now - Duration::from_secs(2));
         assert!(stays(Some(changed), true, now), "the new one isn't in sight yet");
         assert!(!stays(Some(changed), false, now), "the new one is in sight: it goes at once");
-        assert!(!stays(Some(now - NEXT_FOR), true, now), "not for longer than NEXT_FOR");
+        assert!(!stays(Some(Waits::from(now - NEXT_FOR)), true, now), "not for longer than NEXT_FOR");
         assert!(!stays(None, true, now), "never in sight, or nothing came instead: it goes");
+    }
+
+    #[test]
+    fn a_person_in_sight_waits_again_for_others_but_not_for_ever() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut waits = Waits::from(start);
+        // Others asked for every 5 s, and none of them ever comes.
+        for s in [5, 10, 15, 20, 25] {
+            waits = waits.renewed(at(s));
+            assert!(stays(Some(waits), true, at(s + 4)));
+        }
+        assert!(!stays(Some(waits), true, start + NEXT_AT_MOST));
+        assert!(!stays(Some(waits.renewed(at(60))), true, at(60)), "its time is over for good");
+    }
+
+    #[test]
+    fn nobody_else_is_asked_for_once_a_helper_is_on_its_way() {
+        let after = |answer: Ask, helper| {
+            let mut asking = false;
+            answer.holding(&mut asking, || helper);
+            asking
+        };
+        assert!(after(Ask::Loading, true), "the next in the list would be asked for beside the helper");
+        assert!(!after(Ask::Loading, false), "a model on its way holds nobody back");
+        assert!(!after(Ask::Refused(""), false));
+        assert!(after(Ask::Asked(HashSet::new(), None), false));
     }
 
     #[test]
