@@ -208,19 +208,64 @@ pub struct World {
     /// Free Roam with built-in map icons hidden, for peers that agreed to it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub empty_world: bool,
+    /// Which parts of an empty world are on; `None` (and every older server)
+    /// means all of them. Sent only with `empty_world`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_parts: Option<EmptyParts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_segment: Option<WeatherSegment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic: Option<Density>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub people: Option<Density>,
+    /// Other players' names, health and armour over their heads: `Some(false)` hides them in every game that reads this (older games still show them). `None` leaves each player's own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nameplates: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool { !value }
 
+/// The parts of an empty world a server keeps on, one bit each. A part whose
+/// bit is clear is left as the game has it. A game that does not know a bit
+/// ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EmptyParts(pub u32);
+
+impl EmptyParts {
+    /// The game's cash, bank and BuckMe on the HUD and the map.
+    pub const HIDE_CASH: u32 = 1;
+    /// The game's map icon records and their blips.
+    pub const HIDE_MAP_ICONS: u32 = 2;
+    /// The map's Jason & Lucia, Brief and Progress tabs.
+    pub const HIDE_MAP_TABS: u32 = 4;
+    /// Selected story notification feeds.
+    pub const HIDE_STORY_FEEDS: u32 = 8;
+    pub const BLOCK_WEAPON_WHEEL: u32 = 16;
+    pub const BLOCK_PHONE: u32 = 32;
+    /// The game's stock shop scripts.
+    pub const BLOCK_SHOPS: u32 = 64;
+    /// Unlimited stamina (and its HUD bar hidden); resources set a drain.
+    pub const UNLIMITED_STAMINA: u32 = 128;
+    /// Registered doors default to unlocked.
+    pub const UNLOCK_DOORS: u32 = 256;
+    /// Focus (the player's special ability) off, and its HUD bar hidden.
+    pub const DISABLE_FOCUS: u32 = 512;
+    pub const ALL: EmptyParts = EmptyParts(1023);
+
+    pub fn has(self, part: u32) -> bool { self.0 & part != 0 }
+}
+
+impl World {
+    /// Whether an empty world has `part` (an [`EmptyParts`] bit) on.
+    pub fn empty_part(&self, part: u32) -> bool {
+        self.empty_world && self.empty_parts.unwrap_or(EmptyParts::ALL).has(part)
+    }
+}
+
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, weather_segment: None, traffic: None, people: None }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None }
     }
 }
 
@@ -904,6 +949,10 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// Sent to the new driver owner between the vehicle and officer grants.
+    PatrolReturn { officer: u32, car: u32 },
+    /// A visual link for observers after both original grants. Neither owner changes.
+    PatrolParked { officer: u32, car: u32 },
     /// SHARED_WANTED only. A higher level from another confirmed occupant.
     Wanted { object: u32, from: u32, level: u8 },
     Thing { item: SmallThing },
@@ -983,7 +1032,17 @@ pub enum ServerMsg {
     /// Whose game runs the people around you: `leader` (you hide your own
     /// and show clones of theirs), or yours when `None`, with `followers`
     /// players near you showing clones of yours. Sent when it changes.
-    Population { leader: Option<u32>, followers: u32 },
+    Population {
+        leader: Option<u32>,
+        followers: u32,
+        /// LOCAL_POPULATION only. The server may choose a nearer
+        /// source than the group leader, including the receiver itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<u32>,
+        /// Other sources with overlapping streets. Positions already arrive in player states.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        adjacent: Vec<u32>,
+    },
 }
 
 /// Real driver control inputs read from a road/bike vehicle's control
@@ -1081,8 +1140,22 @@ pub struct PlayerState {
     /// from an older build that omits it.
     pub lights: Option<VehicleLights>,
     /// The armour the game says the player wears (its own number, 0 when none),
-    /// in the `"AR01"` extension, last; `None` from an older build.
+    /// in the `"AR01"` extension; `None` from an older build.
     pub armour: Option<f32>,
+    /// The state of the phone in the player's hand while it is out (the
+    /// game's `_GET_MOBILE_PHONE_STATE_FOR_PED`), in the `"PH01"` extension,
+    /// last; `None` when it is away, and from a game or server without
+    /// [`crate::world::PHONE_HELD`]. Only [`phone_state_known`] values are read.
+    pub phone: Option<i8>,
+}
+
+/// The phone states a reader takes from `"PH01"` (seen in the game, build
+/// 194): 9 home or an app, 13 the camera, 5 and 14 putting it away, 0 a call
+/// starting, 4 a call. Away (-1) is no extension. Others are not read, so a
+/// sender cannot make others' games put a state on a copy that no game
+/// showed.
+pub fn phone_state_known(state: i8) -> bool {
+    matches!(state, 0 | 4 | 5 | 9 | 13 | 14)
 }
 
 /// Maximum emergency siren level (`0..=5`).
@@ -1164,6 +1237,7 @@ impl Default for PlayerState {
             driver_inputs: None,
             lights: None,
             armour: None,
+            phone: None,
         }
     }
 }
@@ -1381,6 +1455,41 @@ pub fn decode_radio(b: &[u8]) -> Option<(EntityRef, u32, VehicleRadio)> {
     ))
 }
 
+/// The station a car radio datagram names for a car tuned to the server's own
+/// radio station (`joaat("fastermp_server_station")`): no station of the
+/// game's has this hash. A game that knows it turns the game's own radio off on
+/// that car and plays the server's station from the car instead; an older one
+/// finds no such station and leaves the car's radio as it is.
+pub const SERVER_STATION_HASH: u32 = 0x5A01_52B8;
+
+/// 20 ms of the server's own radio station, as a datagram of its own: tag, a
+/// count, then one Opus packet as a compact voice frame has it
+/// ([`OPUS_VOICE_MARKER`] and the packet, 48 kHz mono). Only a server sends
+/// one, and only to a game that offered [`crate::world::STATION_AUDIO`]. Peers
+/// that do not know the tag drop it.
+const STATION_AUDIO: u8 = 9;
+
+/// A frame of the server's station (see [`STATION_AUDIO`]). `opus` is one
+/// packet of 1 to [`MAX_OPUS_VOICE`] bytes.
+pub fn encode_station_audio(seq: u32, opus: &[u8]) -> Vec<u8> {
+    assert!((1..=MAX_OPUS_VOICE).contains(&opus.len()));
+    let mut b = Vec::with_capacity(6 + opus.len());
+    b.push(STATION_AUDIO);
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(OPUS_VOICE_MARKER);
+    b.extend_from_slice(opus);
+    b
+}
+
+/// `(seq, opus packet)` of a station audio datagram.
+pub fn decode_station_audio(b: &[u8]) -> Option<(u32, &[u8])> {
+    if *b.first()? != STATION_AUDIO {
+        return None;
+    }
+    let seq = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?);
+    Some((seq, compact_voice(b.get(5..)?)?))
+}
+
 /// A 20 ms frame of a player's voice, as a datagram of its own, laid out as a
 /// pose is: tag, who (0 from a client), a count, then the codec's bytes
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
@@ -1462,6 +1571,7 @@ impl Datagram {
                     + 8 * usize::from(s.driver_inputs.is_some() && s.vehicle != 0)
                     + 6 * usize::from(s.lights.is_some())
                     + 8 * usize::from(s.armour.is_some())
+                    + 5 * usize::from(s.phone.is_some())
             }
         };
         let mut b = Vec::with_capacity(capacity);
@@ -1509,11 +1619,17 @@ impl Datagram {
                     b.push(lights.flags);
                     b.push(lights.siren);
                 }
-                // Last: a reader that stops at a tag it does not know has
-                // read every older extension by then.
                 if let Some(armour) = s.armour {
                     b.extend_from_slice(b"AR01");
                     b.extend_from_slice(&armour.to_le_bytes());
+                }
+                // Last: a reader that stops at a tag it does not know has
+                // read every older extension by then.
+                if let Some(phone) = s.phone.filter(|p| phone_state_known(*p))
+                    && matches!(self, Datagram::State { .. })
+                {
+                    b.extend_from_slice(b"PH01");
+                    b.push(phone as u8);
                 }
             }
             Datagram::Echo { nonce, sent_micros } => {
@@ -1540,6 +1656,7 @@ impl Datagram {
                 let mut driver_inputs = None;
                 let mut lights = None;
                 let mut armour = None;
+                let mut phone = None;
                 let mut tail = &b[STATE_LEN..];
                 while tail.len() >= 4 {
                     match &tail[..4] {
@@ -1578,6 +1695,14 @@ impl Datagram {
                             });
                             tail = &tail[8..];
                         }
+                        b"PH01" => {
+                            if tail.len() < 5 {
+                                return None;
+                            }
+                            let state = tail[4] as i8;
+                            phone = (tag == STATE && phone_state_known(state)).then_some(state);
+                            tail = &tail[5..];
+                        }
                         _ => break,
                     }
                 }
@@ -1602,6 +1727,7 @@ impl Datagram {
                     driver_inputs,
                     lights,
                     armour,
+                    phone,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -1751,6 +1877,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_population_preserves_the_original_message_without_an_assignment() {
+        let wire = br#"{"t":"population","leader":3,"followers":0}"#;
+        let old = ServerMsg::Population { leader: Some(3), followers: 0, source: None, adjacent: vec![] };
+        assert_eq!(serde_json::from_slice::<ServerMsg>(wire).unwrap(), old);
+        assert_eq!(serde_json::to_vec(&old).unwrap(), wire);
+        let shared = ServerMsg::Population { leader: Some(3), followers: 0, source: Some(8), adjacent: vec![11] };
+        let bytes = serde_json::to_vec(&shared).unwrap();
+        assert_eq!(serde_json::from_slice::<ServerMsg>(&bytes).unwrap(), shared);
+    }
+
+    #[test]
+    fn parked_and_returned_vehicles_have_distinct_messages() {
+        for (msg, json) in [
+            (ServerMsg::PatrolParked { officer: 7, car: 8 }, r#"{"t":"patrol_parked","officer":7,"car":8}"#),
+            (ServerMsg::PatrolReturn { officer: 7, car: 8 }, r#"{"t":"patrol_return","officer":7,"car":8}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ServerMsg>(json).unwrap(), msg);
+        }
+    }
+
+    #[test]
     fn writer_counts_escaped_bytes_and_respects_each_reader_limit() {
         let msg = ServerMsg::Event { name: "notice".into(), args: vec!["\n".repeat(MAX_MESSAGE / 2).into()] };
         let n = serde_json::to_vec(&msg).unwrap().len();
@@ -1897,6 +2045,36 @@ mod tests {
     }
 
     #[test]
+    fn station_audio_round_trips_and_no_older_decoder_reads_it() {
+        let opus = [0x78, 1, 2, 3];
+        let b = encode_station_audio(41, &opus);
+        assert_eq!(decode_station_audio(&b), Some((41, &opus[..])));
+        // Its tail is a compact voice frame, as a server sends voice.
+        assert_eq!(compact_voice(&b[5..]), Some(&opus[..]));
+        // A game from before the tag drops it: none of its decoders reads it.
+        assert!(Datagram::decode(&b).is_none());
+        assert!(decode_voice(&b).is_none());
+        assert!(decode_voice_marked(&b).is_none());
+        assert!(decode_pose(&b).is_none());
+        assert!(decode_object_pose(&b).is_none());
+        assert!(decode_radio(&b).is_none());
+        assert!(crate::compact_pose::unpack(&b).is_none());
+        assert!(crate::compact_state::unpack(&b).is_none());
+        // Nothing else is read as one.
+        assert!(decode_station_audio(&encode_voice(0, 41, &b[5..])).is_none());
+        assert!(decode_station_audio(&b[..5]).is_none(), "no packet");
+        assert!(decode_station_audio(&b[..3]).is_none());
+        let mut long = encode_station_audio(1, &[7; MAX_OPUS_VOICE]);
+        assert!(decode_station_audio(&long).is_some());
+        long.push(7);
+        assert!(decode_station_audio(&long).is_none());
+        // Not a station of the game's, nor one of the radio's own markers.
+        assert_ne!(SERVER_STATION_HASH, 0);
+        assert_ne!(SERVER_STATION_HASH, 0x077E_9145);
+        assert_ne!(SERVER_STATION_HASH, 0xEBE2_3568);
+    }
+
+    #[test]
     fn radio_owner_stamp_is_a_trailing_extension() {
         let radio = VehicleRadio { flags: RADIO_ENABLED, station_hash: 0x1122_3344, ..Default::default() };
         let target = EntityRef::Object(99);
@@ -1946,6 +2124,7 @@ mod tests {
                 driver_inputs: None,
                 lights: None,
                 armour: None,
+                phone: None,
             },
         };
         assert_eq!(Datagram::decode(&s.encode()), Some(s));
@@ -2005,6 +2184,7 @@ mod tests {
                     driver_inputs: None,
                     lights: None,
                     armour: None,
+                    phone: None,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -2247,6 +2427,58 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_rides_last_only_while_out_and_old_readers_ignore_it() {
+        let s = PlayerState {
+            health: 200,
+            armour: Some(10.0),
+            phone: Some(13),
+            ..Default::default()
+        };
+        let msg = Datagram::State { from: 3, state: s };
+        let bytes = msg.encode();
+        assert_eq!(bytes.len(), STATE_LEN + 8 + 5);
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(&bytes[bytes.len() - 5..], b"PH01\x0d");
+        assert_eq!(Datagram::decode(&bytes), Some(msg));
+        // A reader from before PH01 stops at a tag it does not know, with
+        // armour read: the same as a sender from before it.
+        let mut unknown = bytes.clone();
+        unknown[STATE_LEN + 8..STATE_LEN + 12].copy_from_slice(b"ZZ99");
+        let before = PlayerState { phone: None, ..s };
+        assert_eq!(Datagram::decode(&unknown), Some(Datagram::State { from: 3, state: before }));
+        assert_eq!(decode_e464495(&bytes), decode_e464495(&bytes[..STATE_LEN]));
+        // Away (or unknown) is no extension at all.
+        assert_eq!(Datagram::State { from: 3, state: before }.encode().len(), STATE_LEN + 8);
+        // Each state seen in the game goes; others are neither sent nor read.
+        for state in [0, 4, 5, 9, 13, 14] {
+            let on_foot = PlayerState { phone: Some(state), ..Default::default() };
+            let b = Datagram::State { from: 1, state: on_foot }.encode();
+            assert_eq!(&b[STATE_LEN..], [b'P', b'H', b'0', b'1', state as u8]);
+            let Some(Datagram::State { state: got, .. }) = Datagram::decode(&b) else { panic!("{state}") };
+            assert_eq!(got.phone, Some(state));
+        }
+        for state in [-1, 1, 2, 77, i8::MIN] {
+            let odd = PlayerState { phone: Some(state), ..Default::default() };
+            assert_eq!(Datagram::State { from: 1, state: odd }.encode().len(), STATE_LEN, "{state} sent");
+            let mut b = Datagram::State { from: 1, state: PlayerState { phone: Some(9), ..Default::default() } }.encode();
+            *b.last_mut().unwrap() = state as u8;
+            let Some(Datagram::State { state: got, .. }) = Datagram::decode(&b) else { panic!("{state}") };
+            assert_eq!(got.phone, None, "{state} read");
+        }
+        // Cut short, it is refused like the other extensions.
+        assert_eq!(Datagram::decode(&bytes[..bytes.len() - 1]), None);
+        // Shared objects carry no phone.
+        let object = Datagram::Object { id: 5, state: PlayerState { phone: Some(9), ..Default::default() } };
+        assert_eq!(object.encode().len(), STATE_LEN);
+        // The server's relay keeps it, and so does the compact form.
+        let relayed = Datagram::decode(&bytes).unwrap().from_player(9).encode();
+        let Some(Datagram::State { state: got, .. }) = Datagram::decode(&relayed) else { panic!("relayed") };
+        assert_eq!(got.phone, Some(13));
+        let compact = crate::compact_state::pack(&relayed).expect("packs");
+        assert_eq!(crate::compact_state::unpack(&compact).as_deref(), Some(&relayed[..]));
+    }
+
+    #[test]
     fn driver_inputs_round_trip_and_stay_compatible_with_old_builds() {
         let inputs = DriverInputs { steer: -1.0, throttle: 1.0, brake: 0.0, handbrake: true };
         assert_eq!(DriverInputs::from_bytes(inputs.to_bytes()), inputs);
@@ -2337,6 +2569,7 @@ mod tests {
             driver_inputs: None,
             lights: None,
             armour: None,
+            phone: None,
             seat: NO_SEAT,
             aim: [0.0; 3],
             doors: 0,
@@ -2896,6 +3129,30 @@ mod weather_compat {
         assert_eq!(mid.hour,9);
         assert_eq!(mid.weather_segment.unwrap().fraction(),0.5);
         assert_eq!(mid.advanced(std::time::Duration::from_secs(8)).weather_segment.unwrap().fraction(),1.0);
+    }
+
+    #[test]
+    fn names_over_heads_are_one_optional_field_both_ways() {
+        // A world from before the field reads as "not said".
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":false}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.nameplates, None);
+        // Not said: not sent, so a server that never sets it changes no bytes.
+        assert!(serde_json::to_value(w).unwrap().get("nameplates").is_none());
+        // Said, it round-trips.
+        w.nameplates = Some(false);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["nameplates"], false);
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        // An older game's `World` has no such field and skips it.
+        #[derive(Deserialize)]
+        struct Legacy { hour: u8, ambient: bool }
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.hour, l.ambient), (9, false));
+        // And through a whole Welcome, as a game that knows the field reads it.
+        let welcome = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true,"nameplates":false},"objects":[]}"#;
+        let ServerMsg::Welcome { world, .. } = serde_json::from_str(welcome).unwrap() else { panic!("not a welcome") };
+        assert_eq!(world.nameplates, Some(false));
     }
 }
 

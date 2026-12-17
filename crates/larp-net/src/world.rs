@@ -26,9 +26,97 @@ pub const EMPTY_WORLD: u32 = 1024;
 /// only to a connection that offered this bit, and the bit is offered only by a game that has
 /// somewhere to keep them.
 pub const STREAM_FILES: u32 = 2048;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES; // MAP stays off
+/// A game that plays the server's own radio station: the server sends it the
+/// station's audio ([`crate::proto::encode_station_audio`]) while it is in or
+/// near a car tuned to it, and tells it the station's name (`sixm:station`). A
+/// player who turned server radio off withholds it, and gets neither.
+pub const STATION_AUDIO: u32 = 4096;
+/// The state of the phone in a player's hand, in their states
+/// ([`crate::proto::PlayerState::phone`], the `"PH01"` extension): a game
+/// that sends it and shows it on the copies of others.
+pub const PHONE_HELD: u32 = 8192;
+/// Accept a server-selected source for nearby pedestrians and traffic.
+pub const LOCAL_POPULATION: u32 = 32768;
+/// The held player's visual pose during a close-range grapple.
+pub const GRAPPLE: u32 = 524288;
+
+/// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
+/// The separate leave distance keeps the source stable near the boundary.
+pub const LOCAL_JOIN: f32 = 120.;
+pub const LOCAL_LEAVE: f32 = 140.;
+
+/// Use the same rule before offering an NPC or car and when admitting it.
+/// Streets can overlap. A bridge above one can have a different source.
+pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, [f32; 3])>) -> Option<u32> {
+    sources.filter_map(|(id, p)| {
+        let dz = p[2] - at[2];
+        let d2 = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + dz * dz;
+        (dz.abs() < 6. && d2 < 200. * 200.).then_some((id, d2))
+    }).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|(id, _)| id)
+}
+
+// Reserve the message bits without enabling them in either handshake.
+pub const PATROL_RETURN: u32 = 65536;
+pub const EMERGENCY_VEHICLES: u32 = 262144;
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 11] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES];
+const FEATURES: [u32; 17] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE];
+
+/// The Police category also contains story characters. Only the dispatch
+/// models in the bundled list can be linked to parked patrol cars.
+pub fn dispatch_model(model: u64) -> bool {
+    static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+        // Kerosene ped list (MIT), credited in the source file.
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (category, rest) = line.split_once('|')?;
+            let (name, value) = rest.split_once('|')?;
+            if category != "Police" || !name.contains("_policedispatch_") { return None; }
+            u64::from_str_radix(value, 16).ok()
+        }).collect()
+    });
+    MODELS.contains(&model)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rescue { Medical, Fire }
+
+// Kerosene lists (MIT), credited in the source files. A station employee
+// or hospital worker can be ordinary street population.
+fn crew(model: u64) -> Option<Rescue> {
+    static CREWS: std::sync::LazyLock<Vec<(u64, Rescue)>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (name, value) = line.strip_prefix("Workers|")?.split_once('|')?;
+            let service = if name.contains("_emt_") { Rescue::Medical }
+                else if name.contains("_firefighteruniform_") { Rescue::Fire }
+                else { return None };
+            Some((u64::from_str_radix(value, 16).ok()?, service))
+        }).collect()
+    });
+    CREWS.iter().find_map(|&(id, service)| (model == id).then_some(service))
+}
+
+fn fleet(vehicle: u64) -> Option<Rescue> {
+    static FLEET: std::sync::LazyLock<Vec<(u64, Rescue)>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../apps/sixm-server/resources/peds/vehicles.txt").lines().filter_map(|line| {
+            let (name, value) = line.strip_prefix("Emergency & Military|")?.split_once('|')?;
+            let service = match name {
+                "ambulance" | "ambulance2" => Rescue::Medical,
+                "firetruk2" => Rescue::Fire,
+                _ => return None,
+            };
+            Some((u64::from_str_radix(value, 16).ok()?, service))
+        }).collect()
+    });
+    FLEET.iter().find_map(|&(id, service)| (vehicle == id).then_some(service))
+}
+
+pub fn rescue_model(model: u64) -> bool { crew(model).is_some() }
+pub fn rescue_vehicle(vehicle: u64) -> bool { fleet(vehicle).is_some() }
+pub fn rescue_driver(model: u64, vehicle: u64) -> bool {
+    crew(model).is_some_and(|service| fleet(vehicle) == Some(service))
+}
+pub fn responder_model(model: u64) -> bool { dispatch_model(model) || rescue_model(model) }
+
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -38,7 +126,7 @@ const _: () = {
         all |= FEATURES[i];
         i += 1;
     }
-    assert!(all == MAP | ENABLED, "a feature missing from FEATURES");
+    assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
@@ -112,7 +200,9 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE));
+        assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
+        assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
@@ -143,7 +233,41 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE));
+    }
+    #[test]
+    fn response_links_are_reserved_until_both_ends_can_use_them() {
+        let reserved = PATROL_RETURN | EMERGENCY_VEHICLES;
+        assert_eq!(offer().unwrap() & reserved, 0);
+        assert_eq!(offer_without(0).unwrap() & reserved, 0);
+        assert_eq!(accepted(Some(reserved)), None);
+        assert_eq!(accepted(Some(reserved | PHONE_HELD)), Some(PHONE_HELD));
+    }
+    #[test]
+    fn only_dispatch_officers_qualify_for_a_patrol_link() {
+        assert!(dispatch_model(0xe0d227a44387b3e9));
+        assert!(!dispatch_model(0x3544d53f5e91b166)); // story deputy
+        assert!(!dispatch_model(0));
+    }
+    #[test]
+    fn dispatch_and_rescue_crews_use_their_own_models() {
+        let emt = 0x6134999300302880;
+        let firefighter = 0xea63208e69650ea6;
+        let engine = 0x9f174535f0776a5b;
+        for model in [emt, firefighter] {
+            assert!(rescue_model(model) && responder_model(model) && !dispatch_model(model));
+        }
+        let officer = 0xe0d227a44387b3e9;
+        assert!(responder_model(officer) && !rescue_model(officer));
+        for other in [0x8eb4dcf5d5e5a2d4, 0x3c3e8979e6dcf578, 0] {
+            assert!(!responder_model(other), "hospital staff and station workers stay ordinary");
+        }
+        for ambulance in [0x3b0670bea7102573, 0x4987c27afc041e6d] {
+            assert!(rescue_vehicle(ambulance) && rescue_driver(emt, ambulance));
+            assert!(!rescue_driver(firefighter, ambulance));
+        }
+        assert!(rescue_vehicle(engine) && rescue_driver(firefighter, engine));
+        assert!(!rescue_vehicle(0) && !rescue_driver(emt, engine) && !rescue_driver(0, 0));
     }
     #[test]
     fn compact_voice_needs_both_sides() {
@@ -175,6 +299,15 @@ mod tests {
         assert_eq!(accepted(None), None);
     }
     #[test]
+    fn phone_held_needs_both_sides() {
+        // An old game offers no such bit; an old server answers without it.
+        assert_eq!(accepted(Some(COMPACT_POSE | COMPACT_STATE)).unwrap() & PHONE_HELD, 0);
+        assert_eq!(accepted(Some(offer_without(PHONE_HELD).unwrap())).unwrap() & PHONE_HELD, 0);
+        assert_eq!(negotiate(offer_without(PHONE_HELD).unwrap(), offer()).unwrap() & PHONE_HELD, 0);
+        assert_eq!(accepted(offer()).unwrap() & PHONE_HELD, PHONE_HELD);
+        assert_eq!(accepted(Some(PHONE_HELD)), Some(PHONE_HELD), "a bit of its own: it does not ride on another");
+    }
+    #[test]
     fn stream_files_need_both_sides() {
         // A game with nowhere to keep files does not offer it, and a server never answers with it then.
         let without = offer_without(STREAM_FILES).unwrap();
@@ -186,6 +319,18 @@ mod tests {
         assert_eq!(accepted(Some(with)).unwrap() & STREAM_FILES, STREAM_FILES);
         assert_eq!(accepted(Some(STREAM_FILES)), Some(STREAM_FILES), "a bit of its own: it does not ride on another");
         assert_eq!(STREAM_FILES.count_ones(), 1);
+    }
+    #[test]
+    fn station_audio_needs_both_sides() {
+        // A player who turned server radio off withholds it; the server then never answers with it.
+        let without = offer_without(STATION_AUDIO).unwrap();
+        assert_eq!(without & STATION_AUDIO, 0);
+        assert_eq!(accepted(Some(without)).unwrap() & STATION_AUDIO, 0);
+        // An old game offers no such bit; an old server answers without it.
+        assert_eq!(accepted(Some(COMPACT_POSE)).unwrap() & STATION_AUDIO, 0);
+        assert_eq!(negotiate(COMPACT_POSE | COMPACT_STATE, offer()).unwrap() & STATION_AUDIO, 0);
+        assert_eq!(accepted(offer()).unwrap() & STATION_AUDIO, STATION_AUDIO);
+        assert_eq!(accepted(Some(STATION_AUDIO)), Some(STATION_AUDIO), "a bit of its own: it does not ride on another");
     }
     #[test]
     fn snapshot_checks() {

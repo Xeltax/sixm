@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,8 @@ use crate::{Error, tls};
 
 #[path = "character_names.rs"]
 mod character_names;
+#[path = "grapple_relay.rs"]
+mod grapple_relay;
 #[path = "handoff.rs"]
 mod handoff;
 use character_names::Claims;
@@ -78,6 +81,8 @@ impl BuildPolicy {
     }
 }
 
+mod anticheat;
+pub use anticheat::AnticheatMode;
 mod bans;
 mod things;
 mod host_rules;
@@ -122,6 +127,8 @@ pub struct ServerOptions {
     /// `[console]`: who may use the F9 console's tools (all, by default).
     /// The server refuses a closed `share` and `drop` itself.
     pub console: crate::proto::ConsoleAccess,
+    /// Server-side god mode detection mode (default: off; opt-in `log` or `kick`).
+    pub anticheat: AnticheatMode,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -214,7 +221,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: AnticheatMode::Off }
     }
 }
 
@@ -231,9 +238,8 @@ pub const MAX_SAME_RESOURCE: u8 = 4;
 fn ambient(o: &NetObject) -> bool {
     o.kind == ObjectKind::Ped || o.tag & PARKED_TAG != 0
 }
-/// Players this close (m) share one population: the earliest of them (the
-/// lowest id) runs it, the others show clones of its people. One farther
-/// than [`POPULATION_LEAVE`] from its leader runs its own again.
+/// Players this close (m) share a population group. Games that support
+/// local sources can run different streets within the same group.
 pub const POPULATION_JOIN: f32 = 400.0;
 pub const POPULATION_LEAVE: f32 = 500.0;
 /// An NPC or parked car this far (m) from its owner leaves that owner.
@@ -311,6 +317,7 @@ pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 
 #[path = "admin_moves.rs"]
 mod admin_moves;
+mod population;
 mod wanted;
 pub use admin_moves::Moves;
 
@@ -357,6 +364,9 @@ struct Peer {
     heading: f32,
     /// The population they were last told of: leader, followers.
     population: Option<(Option<u32>, u32)>,
+    /// Nearby source, including this player. None keeps the group policy.
+    population_source: Option<u32>,
+    population_adjacent: Vec<u32>,
     /// What they wear; `None` until they say (a game too old to).
     look: Option<(Vec<u32>, Option<crate::proto::LookVariants>)>,
     receives_looks: bool,
@@ -372,6 +382,9 @@ struct Peer {
     voice_channels: Vec<(u32, VoiceHow)>,
     /// What they were told of their radio.
     radio_tell: RadioTell,
+    /// What they were told of the server's own radio station
+    /// ([`crate::station::tell`]).
+    station_told: Option<Option<String>>,
     /// Whom they hear talking: who, when last, how far.
     voice_heard: Vec<(u32, Instant, f32)>,
     /// What goes to them of what is near, and how often.
@@ -389,6 +402,8 @@ struct Peer {
     /// By their last state here; not before the first one.
     alive: bool,
     map_seq: u64,
+    /// Server-side god mode detector.
+    anticheat: anticheat::GodModeGuard,
 }
 
 /// How far (m) a voice carries.
@@ -687,6 +702,9 @@ struct Hub {
     object_window: ObjectWindow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
+    /// Server-side god mode detection mode (shared atomic so hot paths
+    /// skip taking the admin lock when anticheat is off).
+    anticheat: Arc<AtomicU8>,
     next_id: u32,
     /// Each player's id, by key, for as long as the server runs: a player
     /// who comes back (a game reloaded, crashed or lost its network) gets
@@ -722,6 +740,10 @@ struct Hub {
     quiet_zones: std::collections::BTreeSet<u32>,
     /// Where a new player starts, as the last script to set it asked.
     start_zone: Option<StartZone>,
+    /// The server's own radio station: its name and the cars that play it.
+    station: crate::station::Station,
+    /// Who hears the station, and since when ([`crate::station::AUDIENCE_EVERY`]).
+    station_audience: Option<(Instant, Vec<(quinn::Connection, Outbox)>)>,
 }
 
 /// A server script's choice of the zone new players start in. `holder` is
@@ -914,6 +936,8 @@ impl Hub {
             p.passenger_at=None;
             p.driver_at=None;
             p.population = None;
+            p.population_source = None;
+            p.population_adjacent.clear();
         }
         for (other, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == zone) {
             let _ = p.tx.send(ServerMsg::Joined { player: info.clone() });
@@ -1092,6 +1116,59 @@ impl Hub {
         Some((stamped, epoch, out))
     }
 
+    /// Tells each welcomed game that takes the server's station
+    /// ([`crate::world::STATION_AUDIO`]) its name, or that there is none, when
+    /// that is not what it was told last.
+    fn tell_station(&mut self) {
+        let name = self.station.name.clone();
+        for p in self.peers.values_mut() {
+            if !p.announced || p.mod_bits & crate::world::STATION_AUDIO == 0 {
+                continue;
+            }
+            if let Some(arg) = crate::station::tell(&mut p.station_told, &name) {
+                let _ = p.tx.send(ServerMsg::Event { name: crate::station::STATION_EVENT.to_owned(), args: vec![arg] });
+            }
+        }
+    }
+
+    /// Who hears the server's station now ([`crate::station::audience`]),
+    /// worked out again once in [`crate::station::AUDIENCE_EVERY`].
+    fn station_audience(&mut self, now: Instant) -> Vec<(quinn::Connection, Outbox)> {
+        if self.station.name.is_none() {
+            self.station_audience = None;
+            return Vec::new();
+        }
+        if let Some((at, list)) = &self.station_audience
+            && now.saturating_duration_since(*at) < crate::station::AUDIENCE_EVERY
+        {
+            return list.clone();
+        }
+        let cars: Vec<crate::station::Playing> = self.station.cars(now).into_iter().filter_map(|car| match car {
+            EntityRef::Player(driver) => {
+                let p = self.peers.get(&driver)?;
+                let pos = crate::station::own_car_at(p.pos, p.car, now)?;
+                Some(crate::station::Playing { zone: p.zone, pos, object: None })
+            }
+            EntityRef::Object(oid) => {
+                let o = self.objects.get(&oid).filter(|o| o.kind == ObjectKind::Vehicle)?;
+                Some(crate::station::Playing { zone: self.zone_of(o.owner), pos: o.pos, object: Some(oid) })
+            }
+        }).collect();
+        let ears: Vec<crate::station::Ear> = self.peers.iter().map(|(&id, p)| crate::station::Ear {
+            id,
+            zone: p.zone,
+            pos: p.pos,
+            riding: p.seat_parent,
+            takes: p.announced && p.mod_bits & crate::world::STATION_AUDIO != 0,
+        }).collect();
+        let list: Vec<(quinn::Connection, Outbox)> = crate::station::audience(&cars, &ears)
+            .into_iter()
+            .filter_map(|id| self.peers.get(&id).map(|p| (p.conn.clone(), p.out.clone())))
+            .collect();
+        self.station_audience = Some((now, list.clone()));
+        list
+    }
+
     /// Who gets player `id`'s state: the [`Self::state_audience`], and once in
     /// [`FAR_EVERY`] everyone in the zone. `beat`: a still player's heartbeat
     /// ([`crate::idle`]), which the feeds do not thin again.
@@ -1131,8 +1208,8 @@ impl Hub {
     /// Who keeps NPC `object` when its owner `culler`'s game culled it: a
     /// player in the same zone within [`PED_HANDOVER`], not one that culled it
     /// in the last [`CULL_BLOCK`] (two games would pass it back and forth).
-    /// First the one whose game fills that spot (the lowest id within
-    /// [`CULL_FILL`], as the games pick), then the nearest.
+    /// Honor the current street assignment. Outside its coverage or before
+    /// an election, prefer the lowest id within [`CULL_FILL`], then the nearest.
     fn heir_for_cull(&mut self, object: u32, culler: u32) -> Option<u32> {
         let o = self.objects.get(&object)?;
         if o.kind != ObjectKind::Ped || o.street.is_some() || o.auto_place { return None; }
@@ -1140,6 +1217,15 @@ impl Hub {
         let blocked = self.cull_blocks.entry(object).or_default();
         blocked.retain(|(_, until)| *until > now);
         let blocked: Vec<u32> = blocked.iter().map(|(p, _)| *p).collect();
+        // A follower would keep the old copy while the source fills the same
+        // spot again. Only another street's active source can keep this ID.
+        if let Some(source) = self.peers.get(&culler).filter(|p| p.population_source.is_some())
+            .and_then(|p| population::source_at(&self.peers, p, at))
+        {
+            return (source != culler && !blocked.contains(&source)
+                && self.objects.values().filter(|o| o.owner == source && o.kind == ObjectKind::Ped).count() < MAX_PEDS_EACH)
+                .then_some(source);
+        }
         let near: Vec<(u32, f32)> = self.peers.iter()
             .filter(|(id, p)| **id != culler && p.zone == zone && p.announced && !blocked.contains(id))
             .filter_map(|(id, p)| p.pos.map(|q| (*id, dist(q, at))))
@@ -1331,6 +1417,16 @@ impl Server {
     /// `true`: no shared people; each game keeps its own.
     pub fn set_own_peds(&self, own: bool) {
         hub(&self.hub).own_peds = own;
+    }
+
+    /// Current server-side god mode anticheat mode (`Off`, `Log`, or `Kick`).
+    pub fn anticheat(&self) -> AnticheatMode {
+        self.handle().anticheat()
+    }
+
+    /// Sets server-side god mode anticheat mode and clears in-flight suspicion state.
+    pub fn set_anticheat(&self, mode: AnticheatMode) {
+        self.handle().set_anticheat(mode);
     }
 
     /// The world now, its clock run on.
@@ -1586,6 +1682,43 @@ impl Handle {
         result
     }
 
+    /// A line in the server's log.
+    pub fn say(&self, line: &str) {
+        (self.log)(line.to_owned());
+    }
+
+    /// Puts the server's own radio station on the air under `name`, or takes
+    /// it off (`None`). Every game that takes it is told within a second.
+    pub fn set_station(&self, name: Option<String>) {
+        let mut h = hub(&self.hub);
+        h.station.name = name;
+        h.station_audience = None;
+        h.tell_station();
+    }
+
+    /// Whether anyone hears the server's station now: someone whose game
+    /// takes it is in or near a car tuned to it.
+    pub fn station_heard(&self) -> bool {
+        !hub(&self.hub).station_audience(Instant::now()).is_empty()
+    }
+
+    /// Sends one frame of the station (one Opus packet, 48 kHz mono, 20 ms) to
+    /// everyone who hears it; to how many.
+    pub fn send_station_audio(&self, seq: u32, opus: &[u8]) -> usize {
+        if !(1..=crate::proto::MAX_OPUS_VOICE).contains(&opus.len()) {
+            return 0;
+        }
+        let audience = hub(&self.hub).station_audience(Instant::now());
+        if audience.is_empty() {
+            return 0;
+        }
+        let packet = bytes::Bytes::from(crate::proto::encode_station_audio(seq, opus));
+        for (c, outbox) in &audience {
+            outbox.direct(c, Lane::Voice, packet.clone());
+        }
+        audience.len()
+    }
+
     /// Change voice policy and reset session modes on resource start/stop.
     pub fn set_voice_policy(&self, policy: Option<VoicePolicy>) {
         let mut h = hub(&self.hub);
@@ -1653,6 +1786,18 @@ impl Handle {
         }
     }
 
+    /// Sends an event to player `id` only while the connection with that
+    /// number is the one of key `key` (checked as it is sent): what is meant
+    /// for one player never reaches someone given their number later.
+    /// Whether it was sent.
+    pub fn emit_to_key(&self, id: u32, key: &str, name: &str, args: Vec<serde_json::Value>) -> bool {
+        let h = hub(&self.hub);
+        h.peers
+            .get(&id)
+            .filter(|p| p.info.key == key)
+            .is_some_and(|p| p.tx.send(ServerMsg::Event { name: name.to_owned(), args }).is_ok())
+    }
+
     /// Sends an event only to peers that negotiated the feature.
     pub fn emit_for_feature(&self, to: Target, feature: u32, name: &str, args: Vec<serde_json::Value>) {
         let message = ServerMsg::Event { name: name.to_owned(), args };
@@ -1698,6 +1843,14 @@ impl Handle {
     /// not know one. It is their game's word, not checked here.
     pub fn weapon(&self, id: u32) -> Option<u64> {
         hub(&self.hub).peers.get(&id).map(|p| p.weapon).filter(|w| *w != 0)
+    }
+
+    /// The round trip to player `id`, in whole milliseconds, as the
+    /// connection last measured it (the same figure as the `lines:` log).
+    /// None when there is no such player. It is read, not measured: nothing
+    /// is sent and nothing kept, so asking every frame costs a lookup.
+    pub fn ping(&self, id: u32) -> Option<u32> {
+        hub(&self.hub).peers.get(&id).map(|p| p.conn.rtt().as_secs_f64().mul_add(1000.0, 0.5) as u32)
     }
 
     /// Player `id`'s key and checked Fluxer account, both of the one
@@ -1869,6 +2022,45 @@ impl Handle {
         true
     }
 
+    /// Current server-side god mode anticheat mode (`Off`, `Log`, or `Kick`).
+    pub fn anticheat(&self) -> AnticheatMode {
+        AnticheatMode::from_u8(hub(&self.hub).anticheat.load(Ordering::Relaxed))
+    }
+
+    /// Sets server-side god mode anticheat mode and clears in-flight suspicion state.
+    pub fn set_anticheat(&self, mode: AnticheatMode) {
+        let mut h = hub(&self.hub);
+        h.anticheat.store(mode as u8, Ordering::Relaxed);
+        for p in h.peers.values_mut() {
+            p.anticheat.reset();
+        }
+    }
+
+    /// Marks or unmarks player `id` exempt from god mode anticheat on behalf of resource `holder`.
+    pub fn set_anticheat_exempt(&self, holder: &Arc<()>, id: u32, on: bool) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        peer.anticheat.set_exempt(holder, on, Instant::now());
+        true
+    }
+
+    /// Releases all god mode anticheat exemptions held by resource `holder`.
+    pub fn stop_anticheat_exempt(&self, holder: &Arc<()>) {
+        let now = Instant::now();
+        let mut h = hub(&self.hub);
+        for peer in h.peers.values_mut() {
+            peer.anticheat.release_holder(holder, now);
+        }
+    }
+
+    /// Notes a legitimate script-initiated heal for player `id` so it does not trip combat auto-heal.
+    pub fn note_anticheat_heal(&self, id: u32) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        peer.anticheat.note_heal(Instant::now());
+        true
+    }
+
     /// Closes player `id`'s connection with `reason`.
     pub fn kick(&self, id: u32, reason: &str) -> bool {
         let conn = hub(&self.hub).peers.get(&id).map(|p| p.conn.clone());
@@ -1940,6 +2132,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
         own_peds: false,
+        anticheat: Arc::new(AtomicU8::new(options.anticheat as u8)),
         next_id: 1,
         ids: std::collections::HashMap::new(),
         peers: BTreeMap::new(),
@@ -1955,6 +2148,8 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
         start_zone: None,
+        station: crate::station::Station::default(),
+        station_audience: None,
         event_limit: options.event_limit,
         character_names,
         fluxer: options.fluxer.clone().map(Arc::new),
@@ -2036,7 +2231,7 @@ async fn keep(shared: Shared, log: Log) {
     loop {
         tick.tick().await;
         // Populations.
-        let told: Vec<(u32, Option<u32>, u32)> = {
+        let told = {
             let mut h = hub(&shared);
             // One bounded zone-wide batch per second, even after a late
             // keeper tick. An object appears once and carries its latest set.
@@ -2053,38 +2248,63 @@ async fn keep(shared: Shared, log: Log) {
             h.sync_things();
             let now = Instant::now();
             for p in h.peers.values_mut() { p.sync_radio(now); }
+            h.tell_station();
             let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
             let before: BTreeMap<u32, Option<u32>> = h.peers.iter().map(|(id, p)| (*id, p.population.and_then(|(l, _)| l))).collect();
             let cars: Vec<RideCar> = h.peers.iter().filter_map(|(id, p)| {
                 let (model, driving, seat, at) = p.car?;
                 (at.elapsed() < Duration::from_secs(2)).then_some((*id, p.pos?, model, driving, seat, p.seat_parent))
             }).collect();
-            let riding = rides(&cars);
-            let mut now = BTreeMap::new();
+            let mut groups = BTreeMap::new();
+            let mut sources = BTreeMap::new();
             let zones: std::collections::BTreeSet<u32> = h.peers.values().map(|p| p.zone).collect();
             // No groups: every leader None, no followers.
             let zones = if h.own_peds { Default::default() } else { zones };
             // A quiet zone has no shared population: no leader there either.
             for zone in zones.into_iter().filter(|z| !h.quiet_zones.contains(z)) {
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
-                now.extend(populations_riding(&there, &before, &riding));
+                let local_cars: Vec<_> = cars.iter().copied().filter(|c| h.zone_of(c.0) == zone).collect();
+                let riding = rides(&local_cars);
+                let group = populations_riding(&there, &before, &riding);
+                if h.world.ambient {
+                    sources.extend(population::sources(&h.peers, &group, &riding, now));
+                }
+                groups.extend(group);
             }
+            // Only source IDs change the assignment. Positions are already
+            // streamed. Include nearby sources whose 200 m scans overlap.
+            let streets: Vec<_> = sources.iter().filter_map(|(&id, &source)| {
+                let p = h.peers.get(&id)?;
+                (id == source).then_some((id, p.zone, p.pos?))
+            }).collect();
             let mut told = Vec::new();
             for (id, p) in h.peers.iter_mut() {
-                let leader = now.get(id).copied().flatten();
-                let followers = now.values().filter(|l| **l == Some(*id)).count() as u32;
-                if p.population != Some((leader, followers)) {
+                let leader = groups.get(id).copied().flatten();
+                let followers = groups.values().filter(|l| **l == Some(*id)).count() as u32;
+                let source = sources.get(id).copied();
+                let adjacent: Vec<_> = source.zip(p.pos).into_iter().flat_map(|(own, here)| {
+                    let zone = p.zone;
+                    streets.iter().filter_map(move |&(other, z, at)| {
+                        (other != own && zone == z && dist(here, at) <= RELEVANT).then_some(other)
+                    })
+                }).collect();
+                if p.population != Some((leader, followers)) || p.population_source != source
+                    || p.population_adjacent != adjacent {
                     p.population = Some((leader, followers));
-                    told.push((*id, leader, followers));
+                    p.population_source = source;
+                    // This connection negotiated the assignment. Its replacement
+                    // may have the same player ID but a different feature set.
+                    p.population_adjacent.clone_from(&adjacent);
+                    let _ = p.tx.send(ServerMsg::Population { leader, followers, source, adjacent });
+                    if let Some(other) = source.or(leader).filter(|other| other != id) {
+                        told.push((*id, other));
+                    }
                 }
             }
             told
         };
-        for (id, leader, followers) in told {
-            if let Some(l) = leader {
-                log(format!("#{id} shows #{l}'s population"));
-            }
-            send_to(&shared, id, ServerMsg::Population { leader, followers });
+        for (id, other) in told {
+            log(format!("#{id} shows #{other}'s population"));
         }
         odd = !odd;
         if odd {
@@ -2629,6 +2849,9 @@ fn follower_ambient_overlap(follower: [f32; 3], leader: [f32; 3], at: [f32; 3]) 
 fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
     if h.own_peds { return false; }
     let Some(follower) = h.peers.get(&id) else { return false; };
+    if let Some(source) = population::source_at(&h.peers, follower, at) {
+        return source != id;
+    }
     let Some((Some(leader_id), _)) = follower.population else { return false; };
     let Some(leader) = h.peers.get(&leader_id) else { return false; };
     let fresh = |p: &Peer| p.raw_pose.is_some_and(|(_, t)| t.elapsed() <= Duration::from_secs(2));
@@ -2751,8 +2974,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
         }
         ClientMsg::Remove { object, culled } => {
             if h.objects.get(&object).is_some_and(|o| o.owner == id && !occupied_parked(&h, o)) {
-                // The owner's game culled an NPC: another game that sees it
-                // keeps it, and its copy there becomes the real one.
+                // A game taking over an NPC promotes its existing copy.
                 if culled == Some(true) && let Some(heir) = h.heir_for_cull(object, id) {
                     h.cull_blocks.entry(object).or_default().push((id, Instant::now() + CULL_BLOCK));
                     let o = h.objects.get_mut(&object).expect("object");
@@ -3107,9 +3329,15 @@ fn the_door_leaves_out_only_this_machines_own_and_private_addresses() {
 }
 
 async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: Log, max_players: usize, builds: BuildPolicy, roles: Roles) -> Result<(), Error> {
+    let anticheat = hub(&shared).anticheat.clone();
     let from = conn.remote_address();
     let late = || Error::Protocol("did not join in time".into());
-    let (mut send, mut recv) = waiting.until(conn.accept_bi()).await.ok_or_else(late)?.map_err(|e| Error::Io(e.to_string()))?;
+    let (mut send, mut recv) = match waiting.until(conn.accept_bi()).await.ok_or_else(late)? {
+        Ok(streams) => streams,
+        // A browser's ping closes before its hello: not worth a line.
+        Err(e) if crate::ping::closed_as_ping(&e) => return Ok(()),
+        Err(e) => return Err(Error::Io(e.to_string())),
+    };
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
     let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
@@ -3302,11 +3530,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Passed on to the other players, for a link to the profile.
         let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
         h.retire_things(id);
+        let admitted_at = Instant::now();
         let stale = h.peers.insert(id, Peer {
             mobility: Default::default(),
             claimed_key,
             fluxer: account.clone(),
-            admitted_at: Instant::now(),
+            admitted_at,
             session,
             things_ready: Some(false),
             things: things.map(|_| Default::default()),
@@ -3331,6 +3560,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             car: None,
             heading: 0.0,
             population: None,
+            population_source: None,
+            population_adjacent: Vec::new(),
             look: None,
             receives_looks,
             zone,
@@ -3340,6 +3571,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             voice_wideband:false,
             voice_channels: Vec::new(),
             radio_tell: RadioTell::default(),
+            station_told: None,
             voice_heard: Vec::new(),
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
@@ -3351,6 +3583,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             on_foot: false,
             alive: false,
             map_seq: 0,
+            anticheat: anticheat::GodModeGuard::new(admitted_at),
         });
         // Serialize the tail and initial looks with all later zone updates.
         let tx = &h.peers[&id].tx;
@@ -3451,6 +3684,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut incoming = crate::proto::bounded_client_reader(recv, negotiated, CLIENT_MESSAGE_READ_AHEAD);
     let mut allowance = Allowance::new(hub(&shared).event_limit);
     let mut last_shove: Option<std::time::Instant> = None;
+    let mut grab = grapple_relay::Relay::default();
+    let mut grab_frames = Allowance::new(Some(Limit { burst: 3., every: Duration::from_millis(40) }));
     let mut impacts = Allowance::new(Some(IMPACT_LIMIT));
     let mut pings = Allowance::new(Some(PING_LIMIT));
     // Their big resources go one after another, each read when its turn comes.
@@ -3643,12 +3878,27 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                         impact.damage = impact.damage.clamp(0, 10_000);
                         if send_to(&shared, owner, ServerMsg::Impact { from: id, impact }) && impact.damage > 0 {
+                            if matches!(impact.target, EntityRef::Player(target) if target == owner)
+                                && AnticheatMode::from_u8(anticheat.load(Ordering::Relaxed)).is_enabled()
+                            {
+                                // The admins before the hub, as a join takes them: never the other way round.
+                                let admins = roles.read().unwrap_or_else(|e| e.into_inner());
+                                let mut h = hub(&shared);
+                                if AnticheatMode::from_u8(h.anticheat.load(Ordering::Relaxed)).is_enabled()
+                                    && let Some(victim) = h.peers.get_mut(&owner)
+                                    && !is_admin(&admins, &victim.info.key, victim.fluxer.as_ref())
+                                {
+                                    let rtt = victim.conn.rtt();
+                                    victim.anticheat.on_impact(Instant::now(), impact.damage, rtt);
+                                }
+                            }
                             log(format!("#{id} hit {} for {} ({:?})", impact.target, impact.damage, impact.kind));
                         }
                     }
                     ClientMsg::Melee { target } => {
                         let target = target.filter(|t| *t != id && hub(&shared).peers.contains_key(t));
                         let h = hub(&shared);
+                        grab.aim(&h, id, session, target);
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Melee { from: id, target });
                     }
                     ClientMsg::Look { mut items, variants } => {
@@ -3735,6 +3985,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(match killer { Some(k) => format!("#{id} was killed by #{k}"), None => format!("#{id} died") });
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, false) { continue; }
+                        if let Some(p) = h.peers.get_mut(&id) {
+                            p.anticheat.on_died();
+                        }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Died { id, killer, weapon });
                         // The resources hear of it without the hub's lock.
                         // Only a real change of state, within the limit, goes on to them.
@@ -3746,6 +3999,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(format!("#{id} respawned"));
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, true) { continue; }
+                        if let Some(p) = h.peers.get_mut(&id) {
+                            p.anticheat.on_respawned(Instant::now());
+                        }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Respawned { id });
                         // Only after a death they were told of.
                         let heard = h.scripts.clone().filter(|_| deaths.respawned());
@@ -3800,6 +4056,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                     }
                 }
+                Ok(bytes) if bytes.first() == Some(&crate::grapple::TAG) => {
+                    if grab_frames.take() && let Some(f) = crate::grapple::Frame::decode(&bytes)
+                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f)
+                    {
+                        out.direct(&conn, Lane::Pose, bytes);
+                    }
+                }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
                     if let Some((_, seq, pose)) = crate::proto::decode_pose(&bytes) {
                         // Counted before the idle filter: what the game sends.
@@ -3849,7 +4112,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if !radio.track_time_valid() {
                             continue;
                         }
-                        let relay = hub(&shared).radio_audience(id, conn.stable_id(), target, Instant::now());
+                        let relay = {
+                            let mut h = hub(&shared);
+                            let now = Instant::now();
+                            let relay = h.radio_audience(id, conn.stable_id(), target, now);
+                            // Whether this car plays the server's own station now.
+                            if let Some((stamped, ..)) = &relay {
+                                h.station.note(*stamped, &radio, now);
+                            }
+                            relay
+                        };
                         if let Some((stamped, epoch, others)) = relay {
                             // A shared car carries its owner and ownership epoch, so a
                             // peer can drop what an earlier owner, or an earlier period
@@ -3869,13 +4141,23 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(o) = out { o.direct(&conn, Lane::Echo, bytes); } }
                     Some(Datagram::State { mut state, .. }) => {
                         moved = Some(Instant::now());
+                        let mut ac_log = None;
                         let others = {
+                            // The admins before the hub, as a join takes them: never the other way round.
+                            // Skip the read lock altogether when anticheat is off.
+                            let admins = AnticheatMode::from_u8(anticheat.load(Ordering::Relaxed))
+                                .is_enabled()
+                                .then(|| roles.read().unwrap_or_else(|e| e.into_inner()));
                             let mut h=hub(&shared);
                             let Some(peer)=h.peers.get(&id) else { continue };
                             if peer.conn.stable_id()!=conn.stable_id() || !state.pos.iter().all(|v|v.is_finite())
                                 || peer.last_state_seq.is_some_and(|prev| {
                                     let d=state.seq.wrapping_sub(prev); d==0 || d >= 1u32<<31
                                 }) { continue; }
+                            // The phone in hand only from a game that agreed to send it.
+                            if peer.mod_bits & crate::world::PHONE_HELD == 0 {
+                                state.phone = None;
+                            }
                             // A passenger's independent world pose is not the authority on
                             // where the car is. Admit new links near the car; maintain an
                             // already-admitted link using the owner's accepted pose when fresh.
@@ -3904,6 +4186,37 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 if let Some(clash)=seat_clash(seat_holders(&h.peers),id,car,state.seat,state.flags) {
                                     let n=if clash { &mut h.object_window.driver_conflict_states } else { &mut h.object_window.seat_conflict_states };
                                     *n=n.saturating_add(1);
+                                }
+                            }
+                            if let Some(admins) = admins {
+                                let has_chat = h.resources.contains_key("chat");
+                                let peer = h.peers.get_mut(&id).expect("same locked peer");
+                                let admin = is_admin(&admins, &peer.info.key, peer.fluxer.as_ref());
+                                drop(admins);
+                                let mode = AnticheatMode::from_u8(anticheat.load(Ordering::Relaxed));
+                                if admin {
+                                    peer.anticheat.reset();
+                                } else if let Some(outcome) = peer.anticheat.on_state(Instant::now(), &state, peer.conn.rtt(), mode) {
+                                    match outcome {
+                                        anticheat::Outcome::Trigger(report) if mode.kicks() => {
+                                            if peer.anticheat.mark_kicked() {
+                                                let (target_conn, name) = (peer.conn.clone(), peer.info.name.clone());
+                                                drop(h);
+                                                log(report.event_line(id, "kick"));
+                                                if has_chat {
+                                                    broadcast(&shared, id, &anticheat::announcement(&name));
+                                                }
+                                                close_kicked(&target_conn, anticheat::KICK_REASON);
+                                                continue;
+                                            }
+                                        }
+                                        anticheat::Outcome::Trigger(report) => {
+                                            ac_log = Some(report.event_line(id, "would_kick"));
+                                        }
+                                        anticheat::Outcome::NearMiss(report) => {
+                                            ac_log = Some(report.event_line(id, "near_miss"));
+                                        }
+                                    }
                                 }
                             }
                             let peer=h.peers.get_mut(&id).expect("same locked peer");
@@ -3940,11 +4253,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             // Standing still: one now and then (crate::idle). The
                             // server's own record above is kept up all the same.
                             let beat = match idle.state(&state, Instant::now()) {
-                                Go::Hold => continue,
+                                Go::Hold => {
+                                    drop(h);
+                                    if let Some(line) = ac_log { log(line); }
+                                    continue;
+                                }
                                 go => go == Go::Beat,
                             };
                             h.hearing(&state,id,beat)
                         };
+                        if let Some(line) = ac_log { log(line); }
                         relay_to(others, || Datagram::State { from: id, state }.encode(),
                             |o, out| o.send(Kind::State(Thing::Player(id), said(&state)), out));
                     }
@@ -4043,6 +4361,10 @@ fn project_looks(msg: &mut ServerMsg, bits: u32) {
 
 fn world_for_peer(mut world: World, bits: u32) -> World {
     world.empty_world &= bits & crate::world::EMPTY_WORLD != 0;
+    // Every part on is said by sending none, as before parts existed.
+    if !world.empty_world || world.empty_parts == Some(crate::proto::EmptyParts::ALL) {
+        world.empty_parts = None;
+    }
     world
 }
 
@@ -4063,6 +4385,32 @@ fn empty_world_requires_a_mutual_offer() {
     let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
     assert_eq!(wire.get("empty_world"), Some(&serde_json::Value::Bool(true)));
     assert!(serde_json::from_value::<World>(wire).unwrap().empty_world);
+}
+
+#[test]
+fn empty_world_parts_go_only_with_an_empty_world() {
+    use crate::proto::EmptyParts;
+    let new = welcome_bits(crate::world::offer(), true, true).unwrap_or(0);
+    // All parts on: the wire is the same as before parts existed.
+    for parts in [None, Some(EmptyParts::ALL)] {
+        let world = World { empty_world: true, empty_parts: parts, ..World::default() };
+        let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
+        assert!(wire.get("empty_parts").is_none());
+        let back = serde_json::from_value::<World>(wire).unwrap();
+        assert!(back.empty_part(EmptyParts::BLOCK_WEAPON_WHEEL) && back.empty_part(EmptyParts::HIDE_CASH));
+    }
+    let some = EmptyParts(EmptyParts::ALL.0 & !EmptyParts::BLOCK_WEAPON_WHEEL & !EmptyParts::HIDE_MAP_ICONS);
+    let world = World { empty_world: true, empty_parts: Some(some), ..World::default() };
+    let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
+    assert_eq!(wire.get("empty_parts"), Some(&serde_json::json!(some.0)));
+    let back = serde_json::from_value::<World>(wire).unwrap();
+    assert!(!back.empty_part(EmptyParts::BLOCK_WEAPON_WHEEL) && !back.empty_part(EmptyParts::HIDE_MAP_ICONS));
+    assert!(back.empty_part(EmptyParts::HIDE_CASH) && back.empty_part(EmptyParts::UNLIMITED_STAMINA));
+    // A peer without an empty world gets no parts, and no part is on.
+    let old = welcome_bits(None, true, true).unwrap_or(0);
+    let wire = serde_json::to_value(world_for_peer(world, old)).unwrap();
+    assert!(wire.get("empty_parts").is_none());
+    assert!(!serde_json::from_value::<World>(wire).unwrap().empty_part(EmptyParts::HIDE_CASH));
 }
 
 /// The optional features this server takes up with a game that offered
@@ -4131,7 +4479,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);

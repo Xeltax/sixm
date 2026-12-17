@@ -102,7 +102,13 @@ who = "everyone"
 [list]
 # Set an optional name and description here.
 story = true      # listed twice: "(free roam)" and "(story mode)"
+icon = "icon.png" # optional: a square PNG, 128x128, at most 16 KiB
 ```
+
+Without an icon the list shows the server's initials. For now it shows them
+with one too: the list keeps the icon, but the site and the F8 browser don't
+draw it yet. The icon's rules are in
+[server.toml](../../docs/hosting/server-toml.md#server-icon).
 
 ### Fluxer sign-in
 
@@ -240,6 +246,7 @@ The console itself can always run everything.
 | `players` | who is in |
 | `admin`, `admin add <player>`, `admin remove <player>` | admins |
 | `time 18:30`, `weather rain` (fades in over 30 s), `weather instant rain`, `weather none`, `ambient on\|off`, `world` | the world |
+| `anticheat`, `anticheat off\|log\|kick` | opt-in server-side god mode anticheat (`log` records `ev=anticheat` triggers and near-misses without kicking; `kick`/`on` kicks); admins and resource-exempt players bypass it (`anticheat = "log"` or `true` in `server.toml`, or `--anticheat [log\|kick]` at start) |
 | `objects`, `remove <id>` | the shared cars and objects |
 | `resources` | the resources and whether they run |
 | `start <name>`, `stop <name>`, `restart <name>`, `refresh` | run them; `restart` after editing one sends players the new version at once; `refresh` looks for new folders |
@@ -428,7 +435,10 @@ Run the program in a terminal instead when you need the console.
 - **"UDP port 30120 is in use":** another server runs on this PC; this one
   takes the next free port by itself.
 - **`not listed:`** the reason follows. The list only takes servers whose
-  heartbeats it can trust (signed by the key).
+  heartbeats it can trust (signed by the key). `403 ... not accepted on this
+  list` means the list's maintainers have blocked the server (its address, key,
+  name or tags); it still runs and players can join it by address. Ask the
+  list's maintainers if you think that's a mistake.
 - **A resource didn't start:** the console says why (a script error, with its
   line). Fix it and `restart <name>`.
 - **A misspelt setting:** the server refuses to start and names it.

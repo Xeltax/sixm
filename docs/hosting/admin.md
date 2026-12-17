@@ -34,6 +34,7 @@ not access to the server window. Use Ctrl+C to shut down; `stop` is for a resour
 | `players` | none | Count, IDs, names and shortened public keys. |
 | `admin` | none or `list`; `add <player or fluxer:id>`; `remove <player, full public key or fluxer:id>` | Show admin count, file and online admins; grant to an online player or a Fluxer account; or revoke, including offline by key or account. |
 | `admins` | same as `admin` | Alias for all three operations. |
+| `anticheat` | none, `off`, `log`, `on`, or `kick` | Show the current server-side god mode anticheat mode (`off` by default), or change it until restart. `log` emits `ev=anticheat` trigger (`would_kick`) and near-miss lines by player ID without kicking; `kick`/`on` kicks offenders. Admins and resource-exempt players bypass anticheat. |
 
 ### Machine-readable status
 
@@ -213,10 +214,11 @@ Stop moderation to disable these commands and other moderation tools.
 | Server command | Arguments | Result |
 | --- | --- | --- |
 | `rules` | [reload] | Show greeting and name filter status, or reread both for future joins. |
-| `world` | none | Clock, rate, weather hash or local mode, and ambient state. |
+| `world` | none | Clock, rate, weather hash or local mode, ambient state, traffic, people and whether names are shown. |
 | `time` | `HH:MM` | Set the clock to 00:00–23:59, resetting seconds. |
 | `weather` | none; `cycle`; or optional `instant` followed by a name, `0x` hash or `none` | Report the weather cycle, resume it, or stop it and request a fixed type or local weather. A normal change may wait for the current blend. Use `weather instant rain` for an immediate change. |
 | `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. Off: in free roam the games also share none of their own. |
+| `nameplates` | `on` or `off` | Show or hide other players' names, health and armour over their heads in every game that knows the setting, until restart. `world` shows it. |
 | `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
 | `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
@@ -229,6 +231,32 @@ Admins can do the same from inside the game with `/time 21:30`,
 `/weather cycle`. The [world](../../apps/sixm-server/resources/world/server.luau)
 resource adds them. It comes with every new server; on an older one, copy its
 folder from a fresh `init`. The change is for everyone on the server.
+
+## Radio station
+
+The `radio` resource gives the server its own 24/7 radio station, heard in
+players' cars. It is **off** until you turn it on:
+
+1. Put your station in `resources/radio/config.luau`: a name, the address of
+   an MP3 stream (`http://` or `https://`; the stream itself, not a `.m3u` or
+   `.pls` playlist), and a volume from 0 to 1. AAC streams don't play yet.
+2. Type `start radio` in the server window, or set `autostart = true` in its
+   `resource.toml` to have it start with the server.
+3. `station` (also `/station` for admins in the game) shows how it is doing.
+
+Players tune the car they drive from F3 (Radio) or with `/radio`; passengers
+and everyone near the car hear it too. Your server fetches the stream (only
+while someone is near a tuned car, and stops 15 seconds after the last one has
+gone), encodes it once and sends it to those players: their games never
+connect to the station. Addresses on this machine or a private network are
+refused, also after a redirect, and the server reads at most 64 KiB/s of it.
+
+Upload: about 60 kbit/s (7.5 KB/s) for each player hearing it, the same as one
+person talking on voice. Ten listeners are about 0.6 Mbit/s.
+
+**You need the rights to stream what the station plays**: your server sends it
+on to your players, as any internet radio does. Use a station that allows
+that, or your own.
 
 ## Fix and flip cars
 
@@ -245,7 +273,7 @@ An admin types `/god` in chat to switch god mode on or off for their own
 character, or `/god on` and `/god off`. While it is on, their character can't
 be hurt, by the world or by other players. Chat says whether it is on once
 their game confirms it. Only admins can use it: the server checks, not the
-game. It goes off when the admin leaves, when they are no longer an admin
+game. Admins also bypass server-side god mode anticheat. It goes off when the admin leaves, when they are no longer an admin
 (within a second of `admin remove`) and when the `god` resource stops. Stop
 `god` to turn the command off for everyone. A game too old for it says to
 update SixM.

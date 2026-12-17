@@ -1,9 +1,14 @@
 # Join your first SixM server
 
-You need a Windows PC, an installed game and a compatible Larp runner
-with native DLL mods enabled. SixM includes neither the game nor Larp.
+You need a PC running Windows, or Linux through Proton, an installed game
+and a compatible Larp runner with native DLL mods enabled. SixM includes
+neither the game nor Larp.
 A runner that can load a DLL may still lack the features needed to play.
 Check the [install notes](../../mods/sixm/INSTALL.txt) for runner limits.
+
+On Linux, players report VODKA under Proton working with no extra flags:
+put both DLLs in the runner's mods folder as on Windows. Tell us on the
+issue tracker if your runner or distribution behaves differently.
 
 ## Install once, one way
 
@@ -42,6 +47,16 @@ Close the game and runner. Use the release download from the
 4. Wait for the connection message. Press **T**, type `/players` and
    press Enter. No chat? Try `players` in the SixM console. The two lists
    can differ: the console shows the players your client can see.
+
+**The browser.** F8 opens on the server you played last, under
+**Continue**, with your recent servers beside it. Below are all servers
+with their ping (green is close, red is far) and the news. The tabs at
+the top (**LB** and **RB** on a pad) switch to **Favourites** (star a
+server to keep it there), **History**, **Direct connect**, **Settings**
+and the **Guide**. A server that requires Fluxer says so, and its button
+reads **Join with Fluxer**. **Switch to Classic view**, at the bottom of
+Settings › General, opens the browser from before. It stays your choice
+until you pick **New browser** in it.
 
 **Got an invite instead?** In the SixM console enter `connect` followed by
 a space and the code. For a private address, ask the host for both address

@@ -191,6 +191,7 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
         server_scripts: server,
         client_scripts: client,
         files: assets,
+        maps: Vec::new(),
         ui_page: page,
         autostart: true,
         voice: None,

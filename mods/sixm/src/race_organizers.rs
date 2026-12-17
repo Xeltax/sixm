@@ -55,6 +55,12 @@ const OFF_BY: f32 = 0.02;
 const AMBIENT_LOOKS: u64 = 0xED71_1D80_4A7D_349C;
 /// How long before an interaction the game would not make is tried again.
 const RETRY_PROMPT: Duration = Duration::from_secs(2);
+/// The longest a placed person in clothes of the script's stays out of sight
+/// while they go on: then it shows, dressed or not.
+const VEIL_FOR: Duration = Duration::from_secs(10);
+/// The longest a person no longer asked for stays in sight while the people
+/// asked for instead are on their way.
+const NEXT_FOR: Duration = Duration::from_secs(8);
 
 /// One organizer the script asked for: where, facing which way (degrees,
 /// 0 north, counter-clockwise), and who.
@@ -215,9 +221,6 @@ struct Organizer {
     told: bool,
     /// Asked to face another way since it was last turned.
     turn: bool,
-    /// Who stood here before, in another look: they stay until this one has
-    /// come, so nobody sees an empty spot. Since when they were there.
-    before: Option<(Guid, Instant)>,
 }
 
 impl Organizer {
@@ -230,27 +233,23 @@ impl Organizer {
             prompt_failed: false,
             told: false,
             turn: false,
-            before: None,
-        }
-    }
-
-    /// Who is to be seen here now: this person, or the one before it.
-    fn seen(&self) -> Option<(Guid, Instant)> {
-        match self.state {
-            State::Here { ped, since, .. } => Some((ped, since)),
-            _ => self.before,
         }
     }
 
     /// Gone from the list: its person and interaction removed. A person
     /// still on the way is given back, to be looked out for and removed
     /// when they come.
-    fn take_away(self, m: &Mod) -> impl Iterator<Item = Orphan> + use<> {
+    fn take_away(self, m: &Mod, shown: bool) -> Option<Orphan> {
         if let Some(p) = self.prompt {
             crate::game_interaction::remove(m, p.id);
         }
-        let before = self.before.map(|(ped, found)| Orphan::Found { ped, found, touched: true });
-        leave(self.want, self.state).into_iter().chain(before)
+        let orphan = leave(self.want, self.state);
+        if shown {
+            // In sight: it stays until those asked for instead are.
+            orphan.map(Orphan::waiting)
+        } else {
+            orphan
+        }
     }
 }
 
@@ -258,18 +257,43 @@ impl Organizer {
 /// way (looked for until `FIND_FOR`), or found then (removed once `SETTLE`
 /// has passed since, unless another part of sixm has them by then). `touched`:
 /// they stood as an organizer, so there is something of ours to undo.
+/// `waits`: it was in sight when its set changed, since then, and stays in
+/// sight while the people asked for instead come (see [`stays`]); `hidden`:
+/// taken out of sight, to be removed.
 enum Orphan {
     Asked { want: Want, before: HashSet<Guid>, since: Instant, request: Option<u64> },
-    Found { ped: Guid, found: Instant, touched: bool },
+    Found { ped: Guid, found: Instant, touched: bool, waits: Option<Instant>, hidden: bool },
+}
+
+impl Orphan {
+    fn waiting(self) -> Orphan {
+        match self {
+            Orphan::Found { ped, found, touched, hidden, .. } => {
+                Orphan::Found { ped, found, touched, waits: Some(Instant::now()), hidden }
+            }
+            asked => asked,
+        }
+    }
 }
 
 /// An organizer's state given up: what is left to remove.
 fn leave(want: Want, state: State) -> Option<Orphan> {
     match state {
         State::Asked { before, since, request } => Some(Orphan::Asked { want, before, since, request }),
-        State::Here { ped, since, .. } => Some(Orphan::Found { ped, found: since, touched: true }),
+        State::Here { ped, since, .. } => {
+            Some(Orphan::Found { ped, found: since, touched: true, waits: None, hidden: false })
+        }
         State::Away | State::Failed { .. } => None,
     }
+}
+
+/// Whether a person no longer asked for, in sight since its set changed at
+/// `waits`, stays in sight now: while the people asked for instead are still
+/// `coming`, for at most [`NEXT_FOR`]. Then it goes the moment they show, so
+/// the old and the new never stand there together, and nobody is left with an
+/// empty spot while the new one is made and dressed.
+fn stays(waits: Option<Instant>, coming: bool, now: Instant) -> bool {
+    waits.is_some_and(|at| coming && now.saturating_duration_since(at) < NEXT_FOR)
 }
 
 /// What to do with a person taken for an organizer.
@@ -314,17 +338,6 @@ fn arrange(old: Vec<Organizer>, want: &[Want]) -> (Vec<Organizer>, Vec<Organizer
         o.want = *w;
         list.push(o);
     }
-    // Another look on the same spot: the one there stays until it has come.
-    for o in list.iter_mut().filter(|o| o.want.look.is_some() && o.before.is_none() && matches!(o.state, State::Away)) {
-        let old = left.iter_mut().flatten().find(|l| l.want.look.is_some() && l.want.at == o.want.at && l.seen().is_some());
-        if let Some(old) = old {
-            o.before = old.seen();
-            old.before = None;
-            if matches!(old.state, State::Here { .. }) {
-                old.state = State::Away;
-            }
-        }
-    }
     let gone: Vec<Organizer> = left.into_iter().flatten().collect();
     let changed = before.len() != want.len() || before.iter().zip(want).any(|(a, b)| a != b);
     (list, gone, changed)
@@ -350,6 +363,9 @@ pub(crate) struct Organizers {
     prompts_failed: u32,
     /// The organizer whose interaction was pressed, until taken.
     pressed: Option<usize>,
+    /// People here kept out of sight until they are dressed ([`Placed`]
+    /// shows them with [`Organizers::reveal`]).
+    veiled: HashSet<Guid>,
 }
 
 fn distance(a: [f32; 3], b: Vector3) -> f32 {
@@ -370,12 +386,23 @@ impl Organizers {
         self.list = list;
         if changed {
             self.pressed = None;
+            // Others are asked for again before the last ones came: who is in
+            // sight waits for these now, however often that happens.
+            for o in &mut self.orphans {
+                if let Orphan::Found { waits: Some(since), .. } = o {
+                    *since = Instant::now();
+                }
+            }
         }
         for o in gone {
-            self.orphans.extend(o.take_away(m));
+            let shown = matches!(o.state, State::Here { ped, .. } if !self.veiled.contains(&ped));
+            if let Some(orphan) = o.take_away(m, shown) {
+                self.orphans.push(orphan);
+            }
         }
         self.orphans(m);
         if self.list.is_empty() {
+            self.veiled.clear();
             return;
         }
         let Some(me) = game::player_ped(m).and_then(|p| game::coords(m, p)) else { return };
@@ -384,18 +411,17 @@ impl Organizers {
         let mut asking = self.others.asking || self.asking() || crate::tailor::asking();
         let held = self.held_with_others();
         let mut leaving = Vec::new();
+        let mut came = false;
         for o in &mut self.list {
             let gap = distance(o.want.at, me);
-            // Who stays until the next one comes goes when the player leaves,
-            // whether that one is on its way or could not be made.
-            if let Some((ped, found)) = o.before.take_if(|b| gap > FAR || world::existence(m, b.0) == Some(false)) {
-                leaving.push(Orphan::Found { ped, found, touched: true });
-            }
             o.state = match std::mem::replace(&mut o.state, State::Away) {
                 State::Here { ped, .. } if claimed(ped) => {
                     // Not ours after all: let go, as it was, and not deleted.
                     if let Some(p) = o.prompt.take() {
                         crate::game_interaction::remove(m, p.id);
+                    }
+                    if self.veiled.remove(&ped) {
+                        seen(m, ped, true);
                     }
                     let_go(m, ped);
                     self.failed += 1;
@@ -418,15 +444,20 @@ impl Organizers {
                     if std::mem::take(&mut o.turn) {
                         let _ = world::set_heading(m, ped, o.want.heading);
                     }
+                    if since.elapsed() >= VEIL_FOR && self.veiled.remove(&ped) {
+                        // Its clothes are taking too long: shown as it is.
+                        seen(m, ped, true);
+                        came = true;
+                        m.log(&format!("people: a placed person at {:?} shown before it was dressed", o.want.at));
+                    }
                     State::Here { ped, since, held: held || since.elapsed() >= SETTLE }
                 }
                 State::Away if gap <= NEAR && !asking => match ask(m, &o.want) {
                     Ask::Asked(before, request) => {
                         asking = true;
-                        // The two would push each other off the spot.
-                        if let Some((old, _)) = o.before {
-                            let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(old).bool(false).bool(false));
-                            let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(old).bool(true));
+                        if request.is_some() {
+                            // The two would push each other off the spot.
+                            self.orphans.iter().for_each(|o| step_aside(m, o));
                         }
                         State::Asked { before, since: Instant::now(), request }
                     }
@@ -452,12 +483,15 @@ impl Organizers {
                             crate::tailor::worn_by(request, ped);
                             look_ahead(m, ped);
                         }
-                        if let Some((old, found)) = o.before.take() {
-                            // They may have to wait to be deleted: not in sight.
-                            show(m, old, false);
-                            leaving.push(Orphan::Found { ped: old, found, touched: true });
-                        }
                         o.turn = false;
+                        if o.want.dressed {
+                            // Its own clothes come off before the script's go
+                            // on: out of sight until it is dressed.
+                            seen(m, ped, false);
+                            self.veiled.insert(ped);
+                        } else {
+                            came = true;
+                        }
                         self.made += 1;
                         asking = false;
                         State::Here { ped, since: Instant::now(), held: false }
@@ -466,14 +500,12 @@ impl Organizers {
                         // Not certain which is ours: none is touched.
                         self.failed += 1;
                         asking = false;
-                        stands_on(m, o.before);
                         m.log(&format!("race: {n} people could be the organizer at {:?}: left out for now", o.want.at));
                         State::Failed { since: Instant::now() }
                     }
                     Found::None if since.elapsed() > FIND_FOR => {
                         self.failed += 1;
                         asking = false;
-                        stands_on(m, o.before);
                         m.log(&format!("race: no organizer came at {:?} (model {:016x})", o.want.at, o.want.model));
                         State::Failed { since: Instant::now() }
                     }
@@ -484,13 +516,43 @@ impl Organizers {
             };
         }
         self.orphans.extend(leaving);
+        let here = self.held();
+        self.veiled.retain(|ped| here.contains(ped));
+        if came {
+            // Someone came into sight: those they take the place of go now,
+            // not a turn later.
+            self.orphans(m);
+        }
         self.prompts(m, words);
+    }
+
+    /// Shows a person kept out of sight until it was dressed; those it takes
+    /// the place of go at once.
+    pub(crate) fn reveal(&mut self, m: &Mod, ped: Guid) {
+        if self.veiled.remove(&ped) {
+            seen(m, ped, true);
+            self.orphans(m);
+        }
+    }
+
+    /// Whether `ped` is here but kept out of sight.
+    pub(crate) fn veiled(&self, ped: Guid) -> bool {
+        self.veiled.contains(&ped)
+    }
+
+    /// Whether some person asked for isn't in sight yet: on its way, waiting
+    /// its turn, or here but still being dressed.
+    fn coming(&self) -> bool {
+        self.list.iter().any(|o| match o.state {
+            State::Away | State::Asked { .. } => true,
+            State::Here { ped, .. } => self.veiled.contains(&ped),
+            State::Failed { .. } => false,
+        })
     }
 
     /// The people standing as organizers now.
     pub(crate) fn held(&self) -> HashSet<Guid> {
-        let here = self.list.iter().filter_map(|o| if let State::Here { ped, .. } = o.state { Some(ped) } else { None });
-        here.chain(self.list.iter().filter_map(|o| Some(o.before?.0))).collect()
+        self.list.iter().filter_map(|o| if let State::Here { ped, .. } = o.state { Some(ped) } else { None }).collect()
     }
 
     /// The person for each one asked for, in the order asked: none while
@@ -529,17 +591,19 @@ impl Organizers {
             return;
         }
         let held = self.held_with_others();
+        let coming = self.coming();
+        let now = Instant::now();
         for o in std::mem::take(&mut self.orphans) {
             let keep = match o {
                 Orphan::Asked { want, before, since, request } => match find(m, &want, &before, &held) {
-                    // Found: kept a while, in case it is a copy not yet registered.
+                    // Found: kept a while, in case it is a copy not yet
+                    // registered; out of sight, as nobody asks for it now.
                     Found::One(ped) => {
                         if let Some(request) = request {
                             crate::tailor::worn_by(request, ped);
-                            // Beside the one that took its place: not to be seen.
-                            show(m, ped, false);
                         }
-                        Some(Orphan::Found { ped, found: Instant::now(), touched: want.look.is_some() })
+                        seen(m, ped, false);
+                        Some(Orphan::Found { ped, found: now, touched: false, waits: None, hidden: true })
                     }
                     Found::Unsure(n) => {
                         // Not certain which: none is touched.
@@ -548,19 +612,28 @@ impl Organizers {
                     }
                     Found::None => (since.elapsed() <= FIND_FOR).then_some(Orphan::Asked { want, before, since, request }),
                 },
-                Orphan::Found { ped, found, touched } => {
+                Orphan::Found { ped, found, touched, waits, hidden } => {
                     if world::existence(m, ped) == Some(false) || held.contains(&ped) {
                         None
+                    } else if stays(waits, coming, now) && !claimed(ped) {
+                        Some(Orphan::Found { ped, found, touched, waits, hidden })
                     } else {
-                        match verdict(claimed(ped), found.elapsed()) {
+                        let claimed = claimed(ped);
+                        if !hidden && !claimed {
+                            seen(m, ped, false);
+                        }
+                        let hidden = !claimed;
+                        match verdict(claimed, found.elapsed()) {
                             Verdict::LetGo => {
+                                // Another part of sixm's after all: in sight, as it was.
+                                seen(m, ped, true);
                                 // Never stood as one: their owner's settings stay.
                                 if touched {
                                     let_go(m, ped);
                                 }
                                 None
                             }
-                            Verdict::Wait => Some(Orphan::Found { ped, found, touched }),
+                            Verdict::Wait => Some(Orphan::Found { ped, found, touched, waits: None, hidden }),
                             Verdict::Delete => {
                                 world::delete(m, ped, false);
                                 None
@@ -667,8 +740,12 @@ impl Organizers {
     /// sixm unloading (as on every update) has no next tick to do it.
     pub(crate) fn clear(&mut self, m: &Mod) {
         for o in std::mem::take(&mut self.list) {
-            self.orphans.extend(o.take_away(m));
+            // Nothing comes instead: out of sight at once.
+            if let Some(orphan) = o.take_away(m, false) {
+                self.orphans.push(orphan);
+            }
         }
+        self.veiled.clear();
         self.pressed = None;
         self.orphans(m);
     }
@@ -767,6 +844,8 @@ struct Dressing {
     /// Whether its own clothes came off.
     stripped: bool,
     dressed: crate::outfit::Dressed,
+    /// How many of the items asked for were on, at the last turn.
+    on: usize,
 }
 
 /// What dressing a placed person asks of the game: implemented by it, and by
@@ -824,6 +903,7 @@ impl Dressing {
             Stage::Check => self.check(w, now, ped, model, look),
             Stage::Dressing(since) => {
                 let on = w.dress(&mut self.dressed, ped, model, look);
+                self.on = on;
                 if on < look.items.len() && now.saturating_duration_since(since) >= DRESS_FOR {
                     w.log(format!(
                         "people: a placed person's clothes didn't go on ({on} of {}); it is made again in its own",
@@ -882,8 +962,19 @@ impl Dressing {
             self.stripped = true;
         }
         self.stage = Stage::Dressing(now);
-        w.dress(&mut self.dressed, ped, model, look);
+        self.on = w.dress(&mut self.dressed, ped, model, look);
         Turn::Fine
+    }
+
+    /// Whether there is nothing more to wait for before `look` is seen: all
+    /// of it is on, or it was refused and the person keeps its own clothes.
+    fn done(&self, look: &crate::outfit::Look) -> bool {
+        let current = self.asked.as_ref().is_some_and(|a| &a.0 == look);
+        match self.stage {
+            Stage::Refused => current,
+            Stage::Dressing(_) => current && self.on >= look.items.len(),
+            Stage::Check => false,
+        }
     }
 }
 
@@ -991,7 +1082,7 @@ impl Placed {
         clothes: &BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
     ) {
         let mut here = HashSet::new();
-        for (owner, set) in &self.by_owner {
+        for (owner, set) in &mut self.by_owner {
             let (Some(want), Some(looks)) = (wants.get(owner), clothes.get(owner)) else { continue };
             for (i, ped, model, look) in to_dress(&set.peds(), want, looks) {
                 here.insert(ped);
@@ -1000,6 +1091,9 @@ impl Placed {
                     // A person being dressed is made as asked: `want[i]` is the script's.
                     let f = Fallen { asked: want[i], look: look.clone(), key };
                     self.fallen.entry(owner.clone()).or_default().insert(i, f);
+                } else if set.veiled(ped) && d.done(look) {
+                    // Dressed: seen only now, never in its own clothes or bare.
+                    set.reveal(m, ped);
                 }
             }
         }
@@ -1036,6 +1130,10 @@ impl Placed {
                 .map(|ped| {
                     let ped = ped?;
                     here.insert(ped);
+                    if set.veiled(ped) {
+                        // Out of sight while its clothes go on: not here yet.
+                        return None;
+                    }
                     if let Some(&key) = self.looks.get(&ped) {
                         return Some(key);
                     }
@@ -1056,6 +1154,14 @@ impl Placed {
         if let Some(set) = self.by_owner.get_mut(owner) {
             set.clear(m);
         }
+        self.forget_failures(owner);
+    }
+
+    /// `owner`'s clothes that couldn't be put on are forgotten: it stopped,
+    /// and if it starts again before its people are gone, the same people in
+    /// the same clothes are tried again rather than made undressed.
+    fn forget_failures(&mut self, owner: &str) {
+        self.fallen.remove(owner);
     }
 
     /// Everyone's people given up: a server left.
@@ -1063,6 +1169,7 @@ impl Placed {
         for set in self.by_owner.values_mut() {
             set.clear(m);
         }
+        self.fallen.clear();
         self.undress();
     }
 
@@ -1266,6 +1373,13 @@ fn hold(m: &Mod, ped: Guid, heading: f32) {
     let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(true));
 }
 
+/// In sight, or out of it (and still there).
+fn seen(m: &Mod, ped: Guid, on: bool) {
+    if world::existence(m, ped) == Some(true) {
+        let _ = m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(on).bool(false));
+    }
+}
+
 /// While they come down on their feet: over their spot, where whoever took
 /// their place, or they themselves shifting their weight, would move them.
 fn keep_in_place(m: &Mod, ped: Guid, at: [f32; 3]) {
@@ -1276,21 +1390,19 @@ fn keep_in_place(m: &Mod, ped: Guid, at: [f32; 3]) {
     }
 }
 
-/// Nobody came to take the place of the one there before: solid again.
-fn stands_on(m: &Mod, before: Option<(Guid, Instant)>) {
-    if let Some((ped, _)) = before {
-        let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(true).bool(true));
-    }
-}
-
 /// Someone shown for their face looks straight ahead, not at passers-by.
 fn look_ahead(m: &Mod, ped: Guid) {
     let _ = m.call(AMBIENT_LOOKS, &Args::new().guid(ped).bool(false));
     let _ = m.call(n::TASK_CLEAR_LOOK_AT, &Args::new().guid(ped));
 }
 
-fn show(m: &Mod, ped: Guid, on: bool) {
-    let _ = m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(on).bool(false));
+/// One still in sight until the next has come, on the same spot: nothing runs
+/// into them meanwhile. They are sent away after, or let go solid again.
+fn step_aside(m: &Mod, o: &Orphan) {
+    if let Orphan::Found { ped, waits: Some(_), .. } = o {
+        let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(*ped).bool(false).bool(false));
+        let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(*ped).bool(true));
+    }
 }
 
 /// Freed as the game had them: moving, hurt like anyone, falling.
@@ -1298,7 +1410,6 @@ fn let_go(m: &Mod, ped: Guid) {
     if world::existence(m, ped) != Some(true) {
         return;
     }
-    show(m, ped, true);
     let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(true).bool(true));
     let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(false));
     let _ = game::set_invincible(m, ped, false);
@@ -1349,29 +1460,6 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn another_look_on_a_spot_keeps_the_one_there_until_it_has_come() {
-        let now = Instant::now();
-        let guid = |low| Guid { low, high: 1 };
-        let face = |key| Want { look: Some(key), ..spot(0.0) };
-        let mut a = Organizer::new(face(1));
-        a.state = State::Here { ped: guid(1), since: now, held: true };
-        // Another face: the first stays in sight, and isn't sent away.
-        let (mut list, gone, changed) = arrange(vec![a], &[face(2)]);
-        assert!(changed && matches!(list[0].state, State::Away));
-        assert_eq!(list[0].before.map(|b| b.0), Some(guid(1)));
-        assert!(gone.into_iter().all(|o| o.before.is_none() && leave(o.want, o.state).is_none()));
-        // And another, before the second came: that one is looked out for,
-        // and the first still stays.
-        list[0].state = State::Asked { before: HashSet::new(), since: now, request: None };
-        let (list, gone, _) = arrange(list, &[face(3)]);
-        assert_eq!(list[0].before.map(|b| b.0), Some(guid(1)));
-        assert!(matches!(gone[0].state, State::Asked { .. }) && gone[0].before.is_none());
-        // Nobody takes its place: nothing is kept.
-        let (list, gone, _) = arrange(list, &[]);
-        assert!(list.is_empty() && gone[0].before.is_some());
-    }
 
     #[test]
     fn facing_another_way_is_the_same_person() {
@@ -1550,8 +1638,48 @@ mod tests {
         assert!(!set.idle());
         set.list.clear();
         let ped = Guid { low: 1, high: 0 };
-        set.orphans.push(Orphan::Found { ped, found: Instant::now(), touched: true });
+        set.orphans.push(Orphan::Found { ped, found: Instant::now(), touched: true, waits: None, hidden: false });
         assert!(!set.idle(), "a person still to be removed keeps the set");
+    }
+
+    #[test]
+    fn a_person_in_sight_stays_only_while_the_new_ones_come_and_not_for_long() {
+        let now = Instant::now();
+        let changed = now - Duration::from_secs(2);
+        assert!(stays(Some(changed), true, now), "the new one isn't in sight yet");
+        assert!(!stays(Some(changed), false, now), "the new one is in sight: it goes at once");
+        assert!(!stays(Some(now - NEXT_FOR), true, now), "not for longer than NEXT_FOR");
+        assert!(!stays(None, true, now), "never in sight, or nothing came instead: it goes");
+    }
+
+    #[test]
+    fn only_a_person_in_sight_waits_for_the_one_taking_its_place() {
+        let ped = Guid { low: 1, high: 2 };
+        let here = || {
+            let mut o = Organizer::new(spot(0.0));
+            o.state = State::Here { ped, since: Instant::now(), held: true };
+            o
+        };
+        let waits = |o: Option<Orphan>| matches!(o, Some(Orphan::Found { waits: Some(_), .. }));
+        assert!(waits(leave(spot(0.0), here().state).map(Orphan::waiting)));
+        assert!(!waits(leave(spot(0.0), here().state)), "out of sight: nothing to wait for");
+        let asked = leave(spot(0.0), State::Asked { before: HashSet::new(), since: Instant::now(), request: None }).map(Orphan::waiting);
+        assert!(matches!(asked, Some(Orphan::Asked { .. })), "one still on its way is never waited for");
+    }
+
+    #[test]
+    fn a_set_is_coming_until_each_person_asked_for_is_in_sight() {
+        let ped = Guid { low: 1, high: 0 };
+        let mut set = Organizers::default();
+        assert!(!set.coming(), "nobody asked for: nothing comes");
+        set.ask_for_test(spot(0.0));
+        assert!(set.coming());
+        let mut set = Organizers::default();
+        set.stand(spot(0.0), ped);
+        assert!(!set.coming());
+        set.veiled.insert(ped);
+        assert!(set.coming(), "here but still being dressed");
+        assert!(set.veiled(ped));
     }
 
     #[test]
@@ -1568,7 +1696,7 @@ mod tests {
     fn an_organizer_given_up_leaves_its_person_to_be_decided() {
         let ped = Guid { low: 1, high: 2 };
         let found = Instant::now();
-        assert!(matches!(leave(spot(0.0), State::Here { ped, since: found, held: true }), Some(Orphan::Found { ped: p, found: f, touched: true }) if p == ped && f == found));
+        assert!(matches!(leave(spot(0.0), State::Here { ped, since: found, held: true }), Some(Orphan::Found { ped: p, found: f, touched: true, waits: None, hidden: false }) if p == ped && f == found));
         assert!(matches!(leave(spot(0.0), State::Asked { before: HashSet::new(), since: found, request: None }), Some(Orphan::Asked { .. })));
         assert!(leave(spot(0.0), State::Away).is_none());
         assert!(leave(spot(0.0), State::Failed { since: found }).is_none());
@@ -1756,6 +1884,24 @@ mod tests {
     }
 
     #[test]
+    fn a_placed_person_is_done_only_once_every_item_is_on_or_its_look_was_refused() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        let look = clothes(&[SHIRT, HAT]);
+        assert!(!d.done(&look), "nothing asked yet");
+        w.stuck.insert(HAT);
+        turns(&mut d, &mut w, &look, 2);
+        assert!(!d.done(&look), "one of two on: still out of sight");
+        w.stuck.clear();
+        turns(&mut d, &mut w, &look, 1);
+        assert!(d.done(&look));
+        assert!(!d.done(&clothes(&[SHIRT])), "done with another look, not this one");
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        w.fits = Some(Err("not clothing for this model".into()));
+        turns(&mut d, &mut w, &look, 1);
+        assert!(d.done(&look), "refused: it keeps its own clothes and is seen in them");
+    }
+
+    #[test]
     fn a_placed_person_is_dressed_once_its_look_key_is_read_and_its_clothes_are_off() {
         let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
         assert_eq!(turns(&mut d, &mut w, &clothes(&[SHIRT, HAT]), 3), None);
@@ -1882,5 +2028,28 @@ mod tests {
         // The same person as before: still made undressed.
         let mut fallen = HashMap::from([(0, fell)]);
         assert!(!as_made(&[dressed(0.0)], &looks, &mut fallen)[0].dressed);
+    }
+
+    #[test]
+    fn a_resource_that_stops_takes_its_failures_with_it() {
+        let dressed = Want { dressed: true, model: 7, ..spot(0.0) };
+        let shirt = clothes(&[SHIRT]);
+        let fell = Fallen { asked: dressed, look: shirt.clone(), key: Some(KEY) };
+        let mut placed = Placed::default();
+        let a = Guid { low: 1, high: 0 };
+        placed.stand("shop", dressed, a);
+        placed.stand("guard", dressed, Guid { low: 2, high: 0 });
+        for owner in ["shop", "guard"] {
+            placed.fallen.entry(owner.to_owned()).or_default().insert(0, fell.clone());
+        }
+        // The shop stops while its person is still here: its failure goes,
+        // the guard's stays.
+        placed.forget_failures("shop");
+        assert!(placed.has_set("shop"), "its people go on later turns");
+        assert!(!placed.fallen.contains_key("shop"));
+        assert!(placed.fallen.contains_key("guard"));
+        // Started again with the same person in the same clothes: dressed.
+        let mut none = placed.fallen.remove("shop").unwrap_or_default();
+        assert_eq!(as_made(&[dressed], &[Some(shirt)], &mut none), [dressed]);
     }
 }

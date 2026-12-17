@@ -7,6 +7,7 @@ Start here. Pick the kind of mod you want to make:
 | Change how a server plays: commands, rules, chat, menus, cars, saved data | **SixM resource** (this page) | Luau | everyone who joins, by itself |
 | Use a script you have for FiveM | **FiveM resource**: [Porting from FiveM](fivem.md) | Lua | everyone who joins, by itself |
 | Call the game's own functions (natives): map markers, spawning, weather | **Native mod**: [Native mods](native-mods.md) | Rust, C or C++ | only who installs it by hand |
+| Show a shape of your own in place of a stock one (experimental) | **Own model**: [Own models](own-models.md) | a model file | only you, on your own PC |
 
 Scripts can't call natives. They get the functions SixM gives them, which are
 safe to run on anyone's PC. What isn't there yet needs a native mod, or a
@@ -63,7 +64,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Looks | | `skin.set`, `skin.reset`, `skin.preset` |
 | Ammo | | `ammo.count`, `ammo.fill`: weapons arrive as the game gives them; the server decides when ammo comes |
 | Map parts | | `map.load`, `map.unload`, `map.loaded` |
-| Screen and keys | | `ui.show`, `ui.notify`, `input`, `screen.fade` |
+| Screen and keys | | `ui.show`, `ui.notify`, `input`, `screen.fade`, `screen.effect`, `screen.filter` |
 | Camera | | `camera.set` (a still camera), `camera.clear` |
 | Web pages | | an HTML page over the game: [NUI](../../NUI.md) |
 | The game's phone | | apps of your own in it: [phone](game-phone.md) |

@@ -4,7 +4,7 @@
 
 Edit the file in the working folder, then restart. A matching command-line flag wins.
 Use `--config other.toml` to select a different file; it must exist. Unknown keys
-stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]` and `[admin_tag]`.
+stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]`, `[admin_tag]`, `[convars]` and `[convars_players]`.
 
 Defaults below mean **key omitted**. The [template](../../apps/sixm-server/server.toml)
 written by `sixm-server init` makes three important choices: home, **32** players
@@ -32,11 +32,14 @@ without a file asks for visibility and name, then writes the setup.
 | `minute_ms` | integer | 2000 | 0–4294967295 real milliseconds per game minute; 0 freezes time. | `3000` |
 | `weather` | string | cycle | Blank or `"cycle"` for shared changes; `"none"` for local weather. Otherwise a name or `0x` hex value up to FFFFFFFF. Names are hashed, not checked against a list. | `"rain"` |
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. With `false`, parked cars already there are cleared too, and in free roam the games share none of their own people, traffic and parked cars. | `false` |
-| `empty_world` | boolean | false | Free Roam for a custom gamemode. Skips installing default resources and hides built-in map icons for clients that support it. See [Empty world](#empty-world-for-custom-gamemodes). | `true` |
+| `empty_world` | boolean | false | Free Roam for a custom gamemode. Skips installing default resources and hides built-in map icons for clients that support it. `[empty_world_parts]` turns single parts off. See [Empty world](#empty-world-for-custom-gamemodes). | `true` |
+| `empty_world_parts` | table | every part on | With `empty_world`: each part (`hide_cash`, `hide_map_icons`, `hide_map_tabs`, `hide_story_feeds`, `block_weapon_wheel`, `block_phone`, `block_shops`, `unlimited_stamina`, `disable_focus`, `unlock_doors`) is on unless set to `false`. See [Turning parts off](#turning-parts-off). | `{ block_weapon_wheel = false }` |
+| `nameplates` | boolean | true | true/false: other players' names, with their health and armour bars, over their heads (`--no-nameplates`). With `false` no game that knows the setting draws them, admins' too; an older game still shows them. Tags in chat lines and a resource's own labels stay. A player's own setting in Settings still hides them where the server shows them. Cosmetic only, not a privacy setting: names still reach every game (player list, chat), and positions too. | `false` |
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `compact_voice` | boolean | true | true/false: send games that decode Opus and agree to it only the Opus part of each voice frame, about a quarter of the voice bytes (`--no-compact-voice` turns it off). With `false`, or with games and servers from before it, wideband games get each frame whole (8 kHz and Opus), as before. Games without Opus get the 8 kHz part either way. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
 | `idle_heartbeat` | boolean | true | true/false: a player standing still (body and place unchanged) is passed on 4-5 times a second instead of about 20; the first change goes at once. A player standing in the game's idle animation, or sitting in a car, gets every other pose (aiming, shooting and the like at once), and a sitting player's state goes as a still one's while car, seat and driver inputs stay the same. Saves about a fifth of the server's upload with a few players standing about. `false` (or `--no-idle-heartbeat`) passes on every update, as before. Needs no client update; takes effect on restart. | `false` |
+| `anticheat` | boolean or string | false | `false`/`"off"`, `"log"`, or `true`/`"on"`/`"kick"` (`--anticheat [off\|log\|kick]`). `"log"` records one structured `ev=anticheat` line per trigger (`action=would_kick`) and near-miss (`action=near_miss`, over half the threshold) using player IDs only (no names or IPs), with damage, hits, HP/armour lost, ping, and state gap, without kicking or announcing. `true`/`"kick"` also kicks detected non-admins and announces in chat when the `chat` resource is loaded. Admins and hits cancelled by server-side `on("impact")` (passive mode, safe zones) bypass the check; custom resources using client `ped.set({invincible = true})` or combat `health.set` should call server-side `anticheat.exempt` / `anticheat.note_heal`. | `"log"` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
 | `update_resources` | boolean | true | true/false: a newer build updates the default resources it ships, except files you changed ([Updating a server](updates.md#the-default-resources)). false: it only adds missing files, as before. | `false` |
@@ -70,12 +73,45 @@ and stamina is unlimited by default. Resources can set their own stamina drain.
 
 Loaded registered doors default to unlocked where the title exposes its door
 physics. An empty-world server resource can set a per-door lock with
-`SixM.SetDoorLocked`. Higher game script overrides still take priority.
+`SixM.SetDoorLocked` or a synced open ratio with `SixM.SetDoorOpen`. Higher game script overrides still take priority.
 Place [sixm-ipl](../../resources/sixm-ipl/README.md) in your server's resources
 to choose which IPLs to remove.
 
 Older clients
 can still join under the server's build policy and use their usual map.
+
+### Turning parts off
+
+Each part of an empty world is on unless you set it to `false` in an
+`[empty_world_parts]` table. `empty_world = true` without the table is every
+part, as before. A part set to `false` leaves that part as the game has it.
+Joining in Free Roam and skipping the bundled defaults always come with
+`empty_world`. A misspelt part stops the server with an error.
+
+```toml
+empty_world = true
+
+[empty_world_parts]
+block_weapon_wheel = false
+hide_map_icons = false
+hide_map_tabs = false
+```
+
+| Part | What it does while on |
+| --- | --- |
+| `hide_cash` | Hides the game's cash and bank (BuckMe) on the HUD and the map. |
+| `hide_map_icons` | Hides the game's map icon records and their blips. Resources' map marks show either way. |
+| `hide_map_tabs` | Hides the map's Jason & Lucia, Brief and Progress tabs. |
+| `hide_story_feeds` | Hides selected story notification feeds. |
+| `block_weapon_wheel` | Blocks the weapon wheel control. Off, the wheel shows the weapons the player has. |
+| `block_phone` | Blocks the stock phone control. |
+| `block_shops` | Blocks the stock shop interaction script. |
+| `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own and that setting does nothing. |
+| `disable_focus` | Turns off focus (the player's special ability) and hides its HUD bar. |
+| `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` or `SixM.SetDoorOpen` change. |
+
+Games from before these parts treat every part as on. The server log's
+world line names the parts that are off.
 
 The `--empty-world` flag takes precedence over `SIXM_EMPTY_WORLD` (`1`/`true` to
 enable it, `0`/`false` to disable it). The environment variable takes precedence
@@ -95,9 +131,48 @@ UTF-16 units.
 | `list.site` | string | built-in public list | List site URL for a listed start; blank uses the built-in list. | `"https://example.com"` |
 | `list.name` | string | `"a sixm server"` | Nonempty listing title, cut to 48. | `"example.com"` |
 | `list.description` | string | `""` | Optional text, cut to 300. | `"Free roam"` |
+| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials. Nothing draws it yet: see [Server icon](#server-icon). Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
 | `list.tags` | string array | `[]` | Commas split tags too. The list lowercases and keeps up to eight nonempty tags of up to 20 each. Allow room for automatic mode and first-join tags. | `["casual", "au"]` |
 | `list.public` | string | unset; list uses heartbeat source | External host with optional port. Host: 1–253 ASCII letters, digits, dots, hyphens or colons. Listed port 1–65535; omitted or 0 uses listening port. Blank means unset. | `"example.com:30120"` |
 | `list.story` | boolean | false | true/false: separate listings and counts for free roam and story (zone 1). This changes the listing, not the chat resource's zone logic. | `true` |
+
+### Server icon
+
+`list.icon` gives the server a picture, to show on the list and in the F8
+browser in place of the tile with its initials.
+
+**Not shown yet.** For now the server sends the icon and the list keeps and
+serves it (`/api/icon`), but neither the list site nor the F8 browser draws
+it: players still see the initials. Setting it now does no harm, and the
+icon appears once they do.
+
+**Make it 128×128 pixels.** The F8 browser's server tiles are at most 44 pixels
+wide, in a square with rounded corners (32 pixels in the list rows). 128
+pixels stays sharp on large and high-DPI screens, where the page is scaled
+up. 64×64 is the least that looks right.
+
+| | |
+| --- | --- |
+| Format | PNG, still (no animated PNG) |
+| Shape | square: the same width and height |
+| Size | **128×128** recommended; from 1×1 up to 256×256 is taken |
+| File | at most **16 KiB** (16,384 bytes) |
+| Background | fill the whole square: transparent parts show the page behind |
+| Corners | keep text and logos away from the edges: the corners are rounded off |
+
+A logo with a few flat colours at 128×128 is usually 2–10 KiB. A photo or a
+gradient often isn't. To get under 16 KiB, export an 8-bit (palette, up to
+256 colours) PNG, or run it through a PNG optimiser such as pngquant or
+oxipng. Larger pictures are not shrunk for you: a file over 256×256 or
+16 KiB, or one that isn't square, is refused at start. The log says why,
+for example `icon icon.png: 300×200, and an icon is square; listed without
+an icon`, and the server is listed with its initials.
+
+The server sends only the icon's hash with its heartbeat. When the list hasn't got the
+picture yet, it asks, and the server sends it once (`icon: sent to the list`
+in the log). Change the file and restart to change the icon. Maintainers can
+hide an icon on the public list, in which case the server shows its initials
+again. Older lists and games show the initials and ignore the setting.
 
 `--list` alone overrides file visibility with everyone. An explicit `--who`
 other than everyone turns listing off. A file setting for `list.site` isn't
@@ -140,6 +215,40 @@ starting the new server, or have each admin type `/tag off`.
 | `admin_tag.color` | string | `"red"` | `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `white`, `grey`, or `"#rrggbb"`. | `"#3080ff"` |
 | `admin_tag.brackets` | boolean | true | true: `[Admin]`. false: `Admin`. An admin's `/tag brackets on` or `off` changes it for every admin and is kept over this; `/tag brackets default` goes back to it. | `false` |
 | `admin_tag.bold` | boolean | false | true: the tag is bold (the plain text overlay, without the browser helper, shows the colour only). | `true` |
+
+## Settings for scripts (convars)
+
+Two optional tables hold the settings your FiveM-style resources read with
+`GetConvar`, `GetConvarInt`, `GetConvarFloat` and `GetConvarBool` (see the
+[reference](../modding/reference.md)), so a setting needs no code edit. Each
+key is a name and each value is text, a number or true/false, kept as text.
+The tables are read at start: change them, then restart. In either table a name
+that is empty, over 64 characters or has anything but letters, digits and
+`_ . : -`, a value over 1 KiB, or more than 256 keys stops startup.
+
+- `[convars]` is for **your server's scripts only**. Nothing in it is ever sent
+  to a player's game, whatever its name: a script running in a player's game
+  that asks for one of these names gets its own default. Put a database
+  password, a webhook address or a key here, such as `mysql_connection_string`.
+  Settings copied over from a FiveM `server.cfg` by name belong here.
+- `[convars_players]` is for settings a player's game may read as well. **Every
+  player's game is sent all of them** with each FiveM-style resource's files,
+  whether or not that resource reads them, and a player can read what their
+  game was sent. Put nothing private here. A name starting with `sv_` (any case)
+  stops startup here, and so does a name that is in both tables: the message
+  names the setting, never its value.
+
+The server's scripts read both tables.
+
+**When you upgrade:** without either table every `GetConvar` call gives the
+script's own default, as before, and nothing else changes. A resource that
+only runs here (its `resource.toml` and `.luau` scripts, not an `fxmanifest.lua`
+one) has no `GetConvar`.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `convars` | table | empty | Names to text, number or true/false values, as above. Read by the server's scripts only; never sent to a player's game. | `mysql_connection_string = "mysql://user:password@localhost/db"` |
+| `convars_players` | table | empty | Names to text, number or true/false values, as above. Read by the server's scripts and sent to every player's game. A name starting with `sv_`, or one also in `convars`, stops startup. | `shop_name = "Corner Store"` |
 
 ## The console's tools
 

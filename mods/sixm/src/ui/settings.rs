@@ -11,7 +11,7 @@ use std::path::Path;
 use larp_mod_api::Mod;
 use sixm_egui::egui::{self, RichText};
 
-use super::browser::{self, DIM, GOOD, PINK, RED, WARN, panel, region};
+use super::browser::{self, DIM, GOOD, LIME, RED, WARN, panel, region};
 use super::store;
 use crate::keys::Setting;
 use crate::microphones::{Microphone, matching};
@@ -34,8 +34,9 @@ pub struct View<'a> {
     pub accept_held: bool,
     /// The pad buttons that turn categories, as shown; empty if none.
     pub tab_buttons: &'a str,
-    /// Opened for the keys (`rebinds`): Keybinds comes first.
-    pub keys_first: bool,
+    /// The category shown first: Keybinds when opened for the keys
+    /// (`rebinds`), or the one the page's Settings handed over to.
+    pub first: Option<Category>,
     /// The action waiting for a press on a wheel or joystick.
     pub wheel_waiting: Option<&'static str>,
     pub voice: Voice,
@@ -122,13 +123,15 @@ impl Category {
 
     fn about(self) -> &'static str {
         match self {
-            Category::General => "Your name, how SixM looks, joining, game mode and updates.",
+            Category::General => "Your name, how FasterMP looks, joining, game mode and updates.",
             Category::Players => {
                 "Everyone on this server: who is talking, their ping, muting them, and their IDs in chat."
             }
             Category::Voice => "Talking to players near you on servers that run voice chat.",
             Category::Wheel => "Preview controllers and calibrate separate pedals.",
-            Category::Keybinds => "The keys and controller buttons for SixM's shortcuts and menus.",
+            Category::Keybinds => {
+                "The keys and controller buttons for FasterMP's shortcuts and menus."
+            }
         }
     }
 }
@@ -417,7 +420,7 @@ impl State {
         );
 
         group(ui, "Online", false);
-        if let Some(mut on) = g.discord && ui.checkbox(&mut on, "Show SixM on Discord").changed() {
+        if let Some(mut on) = g.discord && ui.checkbox(&mut on, "Show FasterMP on Discord").changed() {
             actions.push(Action::Discord(on));
         }
         let mut join = g.autojoin;
@@ -429,7 +432,7 @@ impl State {
         }
         hint(
             ui,
-            "Once your world is up, SixM goes back to the server you were in last. Not in story mode: that starts on your own.",
+            "Once your world is up, FasterMP goes back to the server you were in last. Not in story mode: that starts on your own.",
         );
 
         group(ui, "Game mode", false);
@@ -441,7 +444,7 @@ impl State {
                 ui.selectable_value(&mut story, true, "Story mode");
             });
             if g.switching {
-                ui.label(RichText::new("Switching...").color(PINK));
+                ui.label(RichText::new("Switching...").color(LIME));
             }
         });
         if story != shown {
@@ -476,7 +479,7 @@ impl State {
         group(ui, "Updates", false);
         let mut updates = g.updates;
         if ui
-            .checkbox(&mut updates, "Update SixM automatically")
+            .checkbox(&mut updates, "Update FasterMP automatically")
             .changed()
         {
             actions.push(Action::Updates(updates));
@@ -614,8 +617,8 @@ impl State {
 
         if !self.opened {
             self.opened = true;
-            if view.keys_first {
-                self.turn_to(Category::Keybinds);
+            if let Some(first) = view.first {
+                self.turn_to(first);
             }
         }
         let listed = categories(view.players.is_some());
@@ -633,7 +636,7 @@ impl State {
         let panel = panel(ui);
         region(ui, panel.shrink(20.0), |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("SixM").heading().color(PINK));
+                ui.label(RichText::new("FasterMP").heading().color(LIME));
                 ui.label(RichText::new("settings").heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Back").clicked() {
@@ -685,7 +688,7 @@ impl State {
                             RichText::new(self.category.title())
                                 .strong()
                                 .size(18.0)
-                                .color(PINK),
+                                .color(LIME),
                         );
                         ui.label(RichText::new(self.category.about()).small().color(DIM));
                         ui.add_space(8.0);
@@ -748,12 +751,12 @@ impl State {
                         );
                     } else if self.waiting.is_some() {
                         ui.colored_label(
-                            PINK,
+                            LIME,
                             "Press the key to use, or Escape to keep the one it has.",
                         );
                     } else if view.wheel_waiting.is_some() {
                         ui.colored_label(
-                            PINK,
+                            LIME,
                             "Press a button or a hat, or push a stick, on the wheel or joystick. Escape keeps the one it has.",
                         );
                     } else if let Some((note, ok)) = view.note {
@@ -775,7 +778,7 @@ impl State {
             ui.label(RichText::new(title).strong());
             ui.label(
                 RichText::new(if menu_control {
-                    "Used inside SixM's menus. They may share a key with a shortcut."
+                    "Used inside FasterMP's menus. They may share a key with a shortcut."
                 } else {
                     "Work anywhere in the game."
                 })
@@ -818,7 +821,7 @@ impl State {
         let text = if waiting && self.refused {
             RichText::new("Not that key...").color(RED)
         } else if waiting {
-            RichText::new("Press a key...").color(PINK)
+            RichText::new("Press a key...").color(LIME)
         } else {
             RichText::new(&row.key)
         };
@@ -850,7 +853,7 @@ impl State {
         let listening = wheel_waiting == Some(row.id);
         ui.horizontal(|ui| {
             let text = if listening {
-                RichText::new("Press it on the wheel...").color(PINK)
+                RichText::new("Press it on the wheel...").color(LIME)
             } else {
                 RichText::new(&row.wheel)
             };
@@ -1098,10 +1101,10 @@ mod tests {
             let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down", "hotmic", "voicemap"]
                 .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = (8..18).contains(&i); r }).collect();
             let pads = crate::keys::pad_choices();
-            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 250, output: 150 };
+            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
             let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
-            let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", keys_first: self.keys_first, voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
+            let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
             let mut actions = Vec::new();
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
@@ -1162,8 +1165,8 @@ mod tests {
         let on = Preferences {
             enabled: true,
             hot_mic: false, noise_suppression: true,
-            mic: 250,
-            output: 150,
+            mic: 100,
+            output: 100,
         };
         let off = Preferences {
             enabled: false,
@@ -1273,7 +1276,7 @@ mod tests {
             [Action::Autojoin(false)]
         );
         assert_eq!(
-            page.click("Update SixM automatically"),
+            page.click("Update FasterMP automatically"),
             [Action::Updates(false)]
         );
         assert_eq!(page.click("Check for updates"), [Action::CheckUpdates]);
@@ -1412,7 +1415,10 @@ mod tests {
         // Back a step (egui moves it the frame after).
         page.step = -1;
         page.frame(vec![], None, 0.02);
-        assert_eq!(page.focused().as_deref(), Some("Update SixM automatically"));
+        assert_eq!(
+            page.focused().as_deref(),
+            Some("Update FasterMP automatically")
+        );
         assert!(page.step_to("Story mode"));
         page.accept(true);
         assert_eq!(page.state.mode_asked, Some(true));

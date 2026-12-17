@@ -10,12 +10,17 @@
 //! A server with no address of its own is listed at the address its
 //! heartbeats come from (a port-forwarded home server); `public` names
 //! another (a tunnel's, such as playit.gg's).
+//!
+//! A server may have an icon: [`Listing::icon`] names it, [`icon`] gets it
+//! to the list and back.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Identity};
+
+pub mod icon;
 
 /// How often a server tells the list it is still up.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
@@ -50,6 +55,11 @@ pub struct Listing {
     pub fingerprint: String,
     /// The protocol it speaks ([`crate::proto::VERSION`]).
     pub version: u32,
+    /// Its icon's SHA-256 (hex, [`icon::hash`]): the list serves it at
+    /// [`icon::url`]. None for no icon, the initials instead. Older lists
+    /// and games don't know it and leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 impl Listing {
@@ -189,9 +199,54 @@ pub fn fetch(list: &str) -> Result<Vec<Listed>, Error> {
     Ok(serde_json::from_str::<ServerList>(&text)?.servers)
 }
 
+/// A post on the list's news (`/api/news`), for the F8 browser.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct News {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// `YYYY-MM-DD`.
+    #[serde(default)]
+    pub date: String,
+}
+
+#[derive(Deserialize)]
+struct NewsList {
+    #[serde(default)]
+    news: Vec<News>,
+}
+
+/// The list's news, newest first. A list without news (an older one) answers
+/// 404: an error, and the browser shows none.
+pub fn news(list: &str) -> Result<Vec<News>, Error> {
+    let mut r = agent().get(&api(list, "news")).call().map_err(|e| Error::Io(format!("the news: {e}")))?;
+    let status = r.status();
+    let text = r.body_mut().with_config().limit(64 * 1024).read_to_string().map_err(|e| Error::Io(format!("the news: {e}")))?;
+    if !status.is_success() {
+        return Err(Error::Refused(format!("the news: {status}")));
+    }
+    Ok(parse_news(&text)?)
+}
+
+fn parse_news(text: &str) -> Result<Vec<News>, serde_json::Error> {
+    let mut news = serde_json::from_str::<NewsList>(text)?.news;
+    news.retain(|n| !n.title.trim().is_empty());
+    news.truncate(20);
+    Ok(news)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_without_a_title_is_left_out() {
+        let news = parse_news(r#"{"news":[{"title":"A new server browser","body":"F8","date":"2026-12-16"},{"body":"no title"},{"title":" "}],"more":1}"#).unwrap();
+        assert_eq!(news, [News { title: "A new server browser".into(), body: "F8".into(), date: "2026-12-16".into() }]);
+        assert!(parse_news("{}").unwrap().is_empty());
+        assert!(parse_news("[").is_err());
+    }
 
     #[test]
     fn occupancy_respects_names_and_capacity() {
@@ -236,6 +291,30 @@ mod tests {
                 assert_eq!(got.players.len(), 256);
             }
         }
+    }
+
+    #[test]
+    fn the_icon_is_optional_both_ways() {
+        // An older list's row, with nothing about an icon, and a newer
+        // field this build doesn't know: both read.
+        let old = r#"{"name":"a","port":1,"max_players":8,"fingerprint":"ab","version":6,"key":"k","join":"a:1","seen":0,"badge":"x"}"#;
+        assert_eq!(
+            serde_json::from_str::<Listed>(old).unwrap().listing.icon,
+            None
+        );
+        // No icon: nothing sent, so an older list sees what it always did.
+        let plain = Listing {
+            name: "a".into(),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("icon"));
+        let h = icon::hash(b"png");
+        let with = Listing {
+            icon: Some(h.clone()),
+            ..plain
+        };
+        let back: Listing = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back.icon, Some(h));
     }
 
     #[test]

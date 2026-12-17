@@ -32,6 +32,11 @@ first_join = false
 welcome = ""
 # Your own blocked names: one word a line in names.txt beside this file, then true.
 name_filter = false
+# Server-side god mode detection: false/"off" (default), "log" (log ev=anticheat lines
+# for triggers and near-misses without kicking), or true/"kick" (kick + announce).
+# Custom resources using client `ped.set({invincible = true})` or combat `health.set`
+# should pair them with server-side `anticheat.exempt` / `anticheat.note_heal`.
+anticheat = false
 
 # The world, the same for everyone in it.
 time = "12:00"     # the time of day at the start, HH:MM
@@ -40,7 +45,9 @@ weather = ""       # "" or "cycle": one changing weather for everyone; "none": e
 ambient = true     # the game's people and traffic
 # Skip bundled defaults and use Free Roam with the game's map icons hidden.
 # SIXM_EMPTY_WORLD can override this setting for one process.
+# [empty_world_parts] below turns single parts of it off.
 empty_world = false
+nameplates = true  # players' names, health and armour over their heads; false hides them in every game that can
 wanted = true      # free roam: wanted levels and police (never during races); false: no police, as before
 compact_voice = true # voice: Opus alone to games that agree (about a quarter of the bytes); false: every frame whole, as before
 traffic = 0.6      # free roam: 0 stops new traffic, 1 is normal
@@ -65,6 +72,19 @@ key = "sixm-server.key"
 
 # Admins (who may run restricted commands, such as /say) are in admins.txt:
 # type `admin add <player>` into the server while they are in.
+
+# With empty_world: each part is on unless set to false here.
+# [empty_world_parts]
+# hide_cash = true          # the game's cash, bank and BuckMe on the HUD and map
+# hide_map_icons = true     # the game's map icons and blips
+# hide_map_tabs = true      # the map's Jason & Lucia, Brief and Progress tabs
+# hide_story_feeds = true   # story notification feeds
+# block_weapon_wheel = true
+# block_phone = true
+# block_shops = true        # the game's own shop scripts
+# unlimited_stamina = true  # resources can still set a stamina drain
+# disable_focus = true      # the player's focus ability
+# unlock_doors = true       # doors default to unlocked
 
 [fluxer]
 # Fluxer sign-in (HOSTING.md, "Fluxer sign-in"). Players sign in from the game; the
@@ -91,11 +111,30 @@ color = "red"      # red, orange, yellow, green, blue, purple, pink, white, grey
 brackets = true    # false: Admin instead of [Admin]
 bold = false
 
+[convars]
+# Settings your FiveM-style resources read on the server with GetConvar,
+# GetConvarInt, GetConvarFloat and GetConvarBool. A value is text, a number or
+# true/false. These never leave the server: a player's game gets the script's
+# default for them. Passwords, keys and database addresses belong here.
+# mysql_connection_string = "mysql://user:password@localhost/db"
+# sv_webhook = "https://example.invalid/hook"
+
+[convars_players]
+# Settings a player's game may read too. Every one is sent to every player and
+# a player can read it, so put nothing private here. A name starting with sv_
+# is refused here, and so is a name that is also in [convars].
+# shop_name = "Corner Store"
+
 [list]
 # How it looks on the server list and under F8.
 name = "my sixm server"
 description = ""
 tags = []          # e.g. ["eu", "chill"]
+# A picture for the list instead of the initials (kept by the list, not
+# drawn by the site or F8 yet): a square PNG in this
+# folder, 128x128 recommended, at most 256x256 and 16 KiB
+# (docs/hosting/server-toml.md, "Server icon").
+# icon = "icon.png"
 # true: listed twice, "(free roam)" and "(story mode)", each with its own
 # player count. Needs the chat resource, which keeps the two apart.
 story = false

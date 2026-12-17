@@ -23,6 +23,7 @@ Pick what you want to do. SixM is independent and is not affiliated with Rocksta
 - [First resource](modding/README.md): Write and run a SixM resource.
 - [Script reference](modding/reference.md): Resource manifests, APIs, events and compatibility.
 - [Recipes](modding/recipes.md): Small complete resources you can adapt.
+- [Map files](modding/maps.md): The format for placed objects; checked and sent, not shown in the game yet.
 - [Porting a resource](modding/fivem.md): What the compatibility layer supports.
 - [Native mods](modding/native-mods.md): Work with the native mod API rather than Luau.
 - [Browser UI](../NUI.md): Build a browser page for a resource.

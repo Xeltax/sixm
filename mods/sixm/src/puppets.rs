@@ -45,6 +45,7 @@ use std::sync::Mutex;
 #[path="unseen.rs"] pub(crate) mod unseen;
 #[path="ped_admission.rs"] pub(crate) mod ped_admission;
 #[path="model_swap.rs"] mod model_swap;
+#[path="peer_delay.rs"] mod peer_delay;
 use std::time::{Duration, Instant};
 
 use larp_mod_api::{Guid, Mod, Vector3, game};
@@ -1364,6 +1365,15 @@ struct Puppet {
     weapon: u64,
     /// When its weapon was last asked for.
     armed_at: Option<Instant>,
+    /// The phone state put on this body (None: no phone made on it).
+    phone: Option<i8>,
+    /// When the phone was last changed.
+    phone_at: Option<Instant>,
+    /// When the copy's phone was last read back.
+    phone_checked: Option<Instant>,
+    /// Phones made again in a row that the game had ended (the wait before
+    /// the next read doubles with each).
+    phone_remade: u8,
     seated_check: Option<Instant>,
     /// When a vehicle copy that died here, not in its owner's game, was last replaced.
     copy_renewed: Option<Instant>,
@@ -1538,7 +1548,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -1549,6 +1559,11 @@ struct Puppets {
     // Keyed by owner life, independent of visual replica replacement.
     contacts: BTreeMap<u32, fight_contacts::Contacts>,
     pose_since: BTreeMap<u32, Instant>,
+    /// Each player's own playback delay, by player: kept while their copy
+    /// is made again, gone when they leave.
+    delays: BTreeMap<u32, peer_delay::PeerDelay>,
+    /// When the players were last steered, to tell our own hitches.
+    last_tick: Option<Instant>,
     watch: unseen::Watch,
     pop: Option<pop_in::Meter>,
     on: bool,
@@ -1557,7 +1572,7 @@ struct Puppets {
     by_object: BTreeMap<u32, Puppet>,
 }
 
-static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { far_bodies: BTreeMap::new(), contacts: BTreeMap::new(), pose_since: BTreeMap::new(), pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
+static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { far_bodies: BTreeMap::new(), contacts: BTreeMap::new(), pose_since: BTreeMap::new(), delays: BTreeMap::new(), last_tick: None, pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
 
 fn puppets() -> std::sync::MutexGuard<'static, Puppets> {
     PUPPETS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2028,9 +2043,13 @@ pub fn set_on(m: &Mod, on: bool) {
 }
 
 /// Network ids become meaningless on disconnect. A visual purge alone
-/// (teleport, toggle or replacement) must not clear the per-player cooldown.
-pub(crate) fn forget_far_bodies() {
-    puppets().far_bodies.clear();
+/// (teleport, toggle or replacement) must not clear the per-player cooldown
+/// or playback delay; a new session must, as a quick rejoin can reuse an id.
+pub(crate) fn forget_connection() {
+    let mut p = puppets();
+    p.far_bodies.clear();
+    p.delays.clear();
+    p.last_tick = None;
 }
 
 /// Forget streamed puppets now; never bypass the retirement grace on a teleport, toggle or disconnect.
@@ -2430,9 +2449,16 @@ fn lead(rtt: Option<Duration>, driving: bool) -> Duration {
 
 /// Bound prediction at high RTT; back off when packets arrive unevenly.
 fn motion_lead(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerState, Instant)>) -> Duration {
+    lead_parts(rtt, driving, history).0.saturating_sub(slow_sender(history))
+}
+
+/// [`motion_lead`] before the cut for slow senders (players steered by
+/// [`peer_delay`] get that from there), and how much of it was taken off
+/// because states came unevenly.
+fn lead_parts(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerState, Instant)>) -> (Duration, Duration) {
     let requested = lead(rtt, driving);
     if history.len() < 5 {
-        return requested.min(Duration::from_millis(if driving { 110 } else { 80 }));
+        return (requested.min(Duration::from_millis(if driving { 110 } else { 80 })), Duration::ZERO);
     }
     let (reference, first) = history[0];
     let mut offsets: Vec<_> = history.iter().map(|(s, at)| {
@@ -2444,8 +2470,9 @@ fn motion_lead(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerS
     offsets.sort_by(f64::total_cmp);
     let spread_ms = (offsets[offsets.len() * 3 / 4] - offsets[offsets.len() / 4]) * 1000.0;
     let cap_ms = if driving { 185.0 } else { 110.0 };
-    requested.min(Duration::from_millis((cap_ms - spread_ms * 1.5).max(35.0) as u64))
-        .saturating_sub(slow_sender(history))
+    let even = requested.min(Duration::from_millis(cap_ms as u64));
+    let lead = requested.min(Duration::from_millis((cap_ms - spread_ms * 1.5).max(35.0) as u64));
+    (lead, even.saturating_sub(lead))
 }
 
 /// How much later than the usual 50 ms a player's states come, as their
@@ -2528,27 +2555,32 @@ const SLEW: f64 = 0.001;
 
 fn sample_body(view: &View, npc: bool, id: u32, history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration, trim: f64) -> Option<PlayerState> {
     let newest = &history.back()?.0;
-    if newest.vehicle!=0 || !view.pose_windows.get(&(npc,id)).and_then(|q|q.back())
-        .is_some_and(|p| crate::pose::playback::read(&p.1).is_some()) {
-        crate::pose::playback::reset(npc,id);
-        return sample_at(history,now,lead,trim);
-    }
-    let mut cut = None;
+    let stamped = newest.vehicle == 0 && view.pose_windows.get(&(npc, id)).and_then(|q| q.back())
+        .is_some_and(|p| crate::pose::playback::read(&p.1).is_some());
+    // A distant player can arrive by /tp before their first pose. A spawn
+    // request keeps its original site, so even one frame at the old site matters.
+    let mut start = 0;
     for i in (1..history.len()).rev() {
-        let (a,b) = (&history[i-1].0,&history[i].0);
-        if !same_motion(a,b) || (a.flags ^ b.flags) & (flags::DEAD | flags::RAGDOLL) != 0
-            || b.time < a.time || b.time.wrapping_sub(a.time) > 500
-            || (0..3).any(|k| (b.pos[k] - a.pos[k]).abs() > 6.0 && b.vehicle == 0) {
-            cut = Some(history[i].1);
+        let (a, b) = (&history[i - 1].0, &history[i].0);
+        if !stamped && (npc || !foot_sample(a) || !foot_sample(b)) { break; }
+        let jumped = b.vehicle == 0 && (0..3).any(|k| (b.pos[k] - a.pos[k]).abs() > 6.0);
+        if jumped || stamped && (!same_motion(a, b) || (a.flags ^ b.flags) & (flags::DEAD | flags::RAGDOLL) != 0
+            || b.time < a.time || b.time.wrapping_sub(a.time) > 500) {
+            start = i;
             break;
         }
     }
-    // Never let a pre-wrap or pre-reload clock into the median.
+    // Cut by index: the last departure and first arrival can share a receive time.
     let recent;
-    let history = if let Some(start)=cut {
-        recent = history.iter().filter(|(_,t)|*t>=start).copied().collect::<VecDeque<_>>();
+    let history = if start != 0 {
+        recent = history.range(start..).copied().collect::<VecDeque<_>>();
         &recent
-    } else {history};
+    } else { history };
+    if !stamped {
+        crate::pose::playback::reset(npc, id);
+        return sample_at(history, now, lead, trim);
+    }
+    let cut = (start != 0).then_some(history[0].1);
     let offset = offset_of(history, now);
     let cursor = crate::pose::playback::cursor(view,npc,id,now, -offset * 1000., newest.vehicle != 0, cut);
     match cursor {
@@ -2709,6 +2741,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let now = Instant::now();
         let mut all = puppets();
         all.pose_since.retain(|id, _| view.players.contains_key(id));
+        peer_delay::forget_gone(&mut all.delays, |id| view.players.contains_key(&id));
         all.contacts.retain(|id, contact| {
             if !view.players.contains_key(id) { return false; }
             let hp = view.states.get(id).map_or(i32::MAX, |(s, _)| {
@@ -2726,6 +2759,9 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     }
     let now = Instant::now();
     crate::pvplog::received(view, now, STALE);
+    // Our last frame, if this one comes a hitch after it.
+    let hitch = puppets().last_tick.replace(now)
+        .filter(|at| now.saturating_duration_since(*at) >= Duration::from_millis(peer_delay::HITCH_MS));
 
     let mut watches = std::mem::take(&mut puppets().far_bodies);
     watches.retain(|id, _| view.players.contains_key(id));
@@ -2783,7 +2819,15 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let driving = history.back().is_some_and(|(s, _)| s.vehicle != 0);
         let trim = puppets().by_player.get_mut(id).map_or(0.0, |p| steady(&mut p.clock, history, now));
         let rtt = view.player_rtt.get(id).copied();
-        let desired = motion_lead(rtt, driving, history);
+        // Played `later` than DELAY by their own measured delay; turned off,
+        // the old timing with #452's cut for slow senders.
+        let (desired, later) = if peer_delay::on() {
+            let (lead, taken) = lead_parts(rtt, driving, history);
+            (lead, puppets().delays.entry(*id).or_default().update(history, now, hitch, taken))
+        } else {
+            (motion_lead(rtt, driving, history), Duration::ZERO)
+        };
+        let trim = trim + later.as_secs_f64();
         let compensation = puppets().by_player.get_mut(id)
             .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
         let Some(s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
@@ -2864,7 +2908,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         p.owner_grounded_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
             && grounded_owner(newest);
         p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
-        p.window.frame(*id, history, now, DELAY.saturating_sub(compensation), rtt);
+        p.window.frame(*id, history, now, (DELAY + later).saturating_sub(compensation), rtt);
         let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, s.model) else {
             p.doing = "waiting for remote ped model";
             puppets().by_player.insert(*id, p);
@@ -4156,6 +4200,70 @@ fn foot_tasks_allowed(s: &PlayerState, seated: Option<bool>) -> bool {
     foot_sample(s) && seated == Some(false)
 }
 
+/// The least time between two changes of a copy's phone.
+const PHONE_EVERY: Duration = Duration::from_millis(250);
+/// How often a copy's phone is read back, and the least time after a
+/// change before it is. It doubles for each phone the game ended again
+/// soon after it was made (a copy far off reads none for a while), up to
+/// 16 s.
+const PHONE_CHECK: Duration = Duration::from_secs(1);
+
+fn phone_check_after(remade: u8) -> Duration {
+    PHONE_CHECK * (1u32 << remade.min(4))
+}
+
+#[cfg(test)]
+mod phone_check_tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_the_game_keeps_ending_is_read_less_often() {
+        assert_eq!(phone_check_after(0), Duration::from_secs(1));
+        assert_eq!(phone_check_after(1), Duration::from_secs(2));
+        assert_eq!(phone_check_after(4), Duration::from_secs(16));
+        assert_eq!(phone_check_after(200), Duration::from_secs(16));
+    }
+}
+
+/// Brings the phone on a copy's body to `want` (its player's phone state,
+/// None: put away).
+fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
+    let now = Instant::now();
+    // The game can end a copy's phone (its walk, for one): read it back
+    // now and then, and make it again when it is gone.
+    let wait = phone_check_after(p.phone_remade);
+    if p.phone.is_some()
+        && p.phone_at.is_none_or(|at| now.duration_since(at) >= wait)
+        && p.phone_checked.is_none_or(|at| now.duration_since(at) >= wait)
+    {
+        p.phone_checked = Some(now);
+        let read = larp_mod_api::script::mobile::get_mobile_phone_state_for_ped(m, ped);
+        if read == Some(-1) {
+            crate::phone_held::copy_log(m, ped, &format!("gone (put {:?}, {} made again)", p.phone, p.phone_remade), read);
+            p.phone = None;
+            p.phone_remade = p.phone_remade.saturating_add(1);
+        } else if read.is_some() {
+            p.phone_remade = 0;
+        }
+    }
+    if want.is_none() {
+        p.phone_remade = 0;
+    }
+    let Some(act) = crate::phone_held::copy_act(p.phone, want) else { return };
+    if p.phone_at.is_some_and(|at| now.duration_since(at) < PHONE_EVERY) {
+        return;
+    }
+    p.phone_at = Some(now);
+    if crate::phone_held::act_on(m, ped, act) {
+        p.phone = match act {
+            crate::phone_held::CopyAct::Destroy => None,
+            _ => want,
+        };
+        let read = larp_mod_api::script::mobile::get_mobile_phone_state_for_ped(m, ped);
+        crate::phone_held::copy_log(m, ped, &format!("{act:?} for {want:?}"), read);
+    }
+}
+
 fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
@@ -4248,6 +4356,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.struck_at = None;
         p.stale_knockdown = None;
         p.events_open = false;
+        // A new body has no phone.
+        p.phone = None;
+        p.phone_remade = 0;
     }
     if !player_replica && bound != model { p.doing="waiting for changed ped model"; return; }
     if matches!(entity, EntityRef::Object(_)) && NPC_BARE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4269,6 +4380,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     if !fight(m, p, ped, s, matches!(entity, EntityRef::Object(_)), on_foot) {
         if let EntityRef::Player(id) = entity { crate::ride::release_driver(m, id); }
         p.air.reset_active(s.time);
+        // Down or dead: the phone goes away at once, as on its player's screen.
+        phone_on_copy(m, p, ped, None);
         // A locally lethal hit must be sent from this guid now, not a later replacement.
         if p.hurt > 0 { struck(m, p, ped, entity); }
         return;
@@ -4509,6 +4622,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, Some(veh)); }
         keep_aboard(m, p, ped, veh);
         p.air.reset_active(s.time);
+        // No phone on a copy in a vehicle (on foot only, for now).
+        phone_on_copy(m, p, ped, None);
         return;
     }
     if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, None); }
@@ -4537,6 +4652,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.weapon = s.weapon;
         }
     }
+    // The phone in the player's hand (only players' states carry one).
+    phone_on_copy(m, p, ped, if player_replica { s.phone } else { None });
     if let EntityRef::Player(id) = entity {
         // A player's copy: each state's shot once, as its copy reaches it.
         for (aim, weapon, seq) in std::mem::take(&mut p.shots) {
@@ -7086,6 +7203,20 @@ mod tests {
     }
 
     #[test]
+    fn a_new_session_starts_every_playback_delay_afresh() {
+        let id = 0xF0F0_0507;
+        {
+            let mut p = puppets();
+            p.delays.insert(id, peer_delay::PeerDelay::default());
+            p.last_tick = Some(Instant::now());
+        }
+        forget_connection();
+        let p = puppets();
+        assert!(!p.delays.contains_key(&id), "a quick rejoin reusing the id must not inherit the old delay");
+        assert!(p.last_tick.is_none());
+    }
+
+    #[test]
     fn every_firing_state_is_one_shot_however_the_frames_fall() {
         // Automatic fire: a shot every other state, 100 ms apart, for a second.
         let fired: Vec<u32> = (10..30).filter(|n| n % 2 == 0).collect();
@@ -7521,6 +7652,12 @@ mod tests {
         assert_eq!(slow_sender(&slow), Duration::from_millis(93));
         assert_eq!(slow_sender(&history(0)), Duration::ZERO);
         assert_eq!(motion_lead(high, true, &slow), Duration::from_millis(185 - 93));
+        // What the cap for uneven arrivals took, for peer_delay not to count
+        // it again: nothing while the lead is under the cap anyway, and the
+        // slow sender's cut is left to peer_delay.
+        assert_eq!(lead_parts(high, true, &history(70)), (Duration::from_millis(80), Duration::from_millis(105)));
+        assert_eq!(lead_parts(low, true, &history(70)), (Duration::from_millis(20), Duration::ZERO));
+        assert_eq!(lead_parts(high, true, &slow), (Duration::from_millis(185), Duration::ZERO));
     }
 
     #[test]
@@ -7682,6 +7819,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn on_foot_teleport_uses_the_arrival_before_new_poses() {
+        let id = 19302;
+        let start = Instant::now();
+        let now = start + Duration::from_millis(100);
+        let old = PlayerState { time: 0, health: 100, model: 1, pos: [1000., 0., 1.], ..Default::default() };
+        let here = PlayerState { time: 100, pos: [2., 0., 1.], ..old };
+        let mut history = VecDeque::from([(old, start), (here, now)]);
+        let mut view = View::default();
+        let play = |view: &View, history: &VecDeque<_>, at, npc| {
+            sample_body(view, npc, id, history, at, Duration::ZERO, 0.).unwrap()
+        };
+        // Distant players send states without poses. The very first local
+        // request must be at the destination, even with playback delay.
+        assert_eq!(play(&view, &history, now, false).pos, here.pos);
+        assert_eq!(play(&view, &history, now + DELAY / 2, false).pos, here.pos);
+        assert_eq!(play(&view, &history, now, true).pos, old.pos);
+        // The last departure and first arrival can share a receive time.
+        history.insert(1, (PlayerState { time: 50, ..old }, now));
+        assert_eq!(play(&view, &history, now, false).pos, here.pos);
+
+        // A stamped pose from before the trip can still be in the window.
+        // SXR2 at sender time zero, with the stamp's check byte in slots 32..40.
+        let mut packet = b"SXR2".to_vec();
+        packet.extend(old.model.to_le_bytes());
+        packet.extend(40u16.to_le_bytes());
+        packet.extend(0u32.to_le_bytes());
+        packet.extend([255; 5]);
+        for i in 0..40 {
+            packet.extend([0, 0, 0, 0, 0, (((0xd1u64 << 32) >> i) as u8 & 1) << 7]);
+        }
+        packet.push(0);
+        assert_eq!(crate::pose::playback::read(&packet), Some(0));
+        view.pose_windows.insert((false, id), std::sync::Arc::new(VecDeque::from([(1, packet.into(), start)])));
+        let before = VecDeque::from([(old, start)]);
+        assert_eq!(play(&view, &before, start, false).pos, old.pos);
+        assert_eq!(play(&view, &history, now, false).pos, here.pos);
+        crate::pose::playback::reset(false, id);
     }
 
     #[test]
