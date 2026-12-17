@@ -109,6 +109,8 @@ struct Shop {
     requests: u64,
     asking: Option<[u32; 2]>,
     looked: Option<Instant>,
+    /// The looks held, and those of them waiting for a ped, as last logged.
+    told: (usize, usize),
 }
 
 static SHOP: Mutex<Option<Shop>> = Mutex::new(None);
@@ -211,6 +213,7 @@ impl Shop {
         let place = [at.x, at.y, at.z];
         let full = self.full(place);
         if let Some((request, name)) = self.again(model, key, place) {
+            m.log(&format!("people: asked again in the look still waiting for its person; {}", self.held()));
             return Step::Ready(request, name);
         }
         let shop = self;
@@ -468,6 +471,20 @@ impl Shop {
         for look in shop.done(Instant::now(), |ped| world::existence(m, ped)) {
             look.release(m);
         }
+        let now = shop.counts();
+        if std::mem::replace(&mut shop.told, now) != now {
+            m.log(&format!("people: {}", shop.held()));
+        }
+    }
+
+    /// The looks held, and those of them still waiting for a ped.
+    fn counts(&self) -> (usize, usize) {
+        (self.looks.len(), self.looks.iter().filter(|l| l.open > 0).count())
+    }
+
+    fn held(&self) -> String {
+        let (all, waiting) = self.counts();
+        format!("{all} looks held, {waiting} waiting for their person")
     }
 }
 
