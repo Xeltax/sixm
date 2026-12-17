@@ -285,18 +285,6 @@ impl Waits {
     }
 }
 
-/// A person in a look made to measure who was asked of the game and hadn't
-/// come when FasterMP unloaded: what the next one needs to find them.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Pending {
-    /// The number of the request with `tailor`.
-    pub request: u64,
-    pub model: u64,
-    pub at: [f32; 3],
-    /// The people who were there before.
-    pub before: HashSet<Guid>,
-}
-
 impl Orphan {
     fn waiting(self) -> Orphan {
         match self {
@@ -510,7 +498,7 @@ impl Organizers {
                         State::Failed { since: Instant::now() }
                     }
                 },
-                State::Asked { before, since, request } => match find(m, &o.want, &before, &held) {
+                State::Asked { before, since, request } => match find(m, &o.want, &before, &held, request) {
                     Found::One(ped) => {
                         settle(m, ped, o.want.heading);
                         if let Some(request) = request {
@@ -534,12 +522,14 @@ impl Organizers {
                         // Not certain which is ours: none is touched.
                         self.failed += 1;
                         asking = false;
+                        request.map(crate::tailor::not_found);
                         m.log(&format!("race: {n} people could be the organizer at {:?}: left out for now", o.want.at));
                         State::Failed { since: Instant::now() }
                     }
                     Found::None if since.elapsed() > FIND_FOR => {
                         self.failed += 1;
                         asking = false;
+                        request.map(crate::tailor::not_found);
                         m.log(&format!("race: no organizer came at {:?} (model {:016x})", o.want.at, o.want.model));
                         State::Failed { since: Instant::now() }
                     }
@@ -629,7 +619,7 @@ impl Organizers {
         let now = Instant::now();
         for o in std::mem::take(&mut self.orphans) {
             let keep = match o {
-                Orphan::Asked { want, before, since, request } => match find(m, &want, &before, &held) {
+                Orphan::Asked { want, before, since, request } => match find(m, &want, &before, &held, request) {
                     // Found: kept a while, in case it is a copy not yet
                     // registered; out of sight, as nobody asks for it now.
                     Found::One(ped) => {
@@ -641,10 +631,15 @@ impl Organizers {
                     }
                     Found::Unsure(n) => {
                         // Not certain which: none is touched.
+                        request.map(crate::tailor::not_found);
                         m.log(&format!("race: {n} people could be an organizer no longer wanted at {:?}: left", want.at));
                         None
                     }
-                    Found::None => (since.elapsed() <= FIND_FOR).then_some(Orphan::Asked { want, before, since, request }),
+                    Found::None if since.elapsed() > FIND_FOR => {
+                        request.map(crate::tailor::not_found);
+                        None
+                    }
+                    Found::None => Some(Orphan::Asked { want, before, since, request }),
                 },
                 Orphan::Found { ped, found, touched, waits, hidden } => {
                     if world::existence(m, ped) == Some(false) || held.contains(&ped) {
@@ -786,20 +781,12 @@ impl Organizers {
 
     /// FasterMP unloading: no tick comes after this, so those still waiting out
     /// `SETTLE` are decided now. Copies of other players go with sixm too.
-    /// Returns those still on the way in a look made to measure: they come
-    /// after this, and are the next FasterMP's to [`expect`](Self::expect).
-    pub(crate) fn unload(&mut self, m: &Mod) -> Vec<Pending> {
+    /// One still on the way in a look made to measure is known by its look, and
+    /// taken away, by the FasterMP loaded next (`tailor::adopt`).
+    pub(crate) fn unload(&mut self, m: &Mod) {
         self.clear(m);
-        let mut pending = Vec::new();
         for o in std::mem::take(&mut self.orphans) {
-            let (ped, touched) = match o {
-                Orphan::Found { ped, touched, .. } => (ped, touched),
-                Orphan::Asked { want, before, request: Some(request), .. } => {
-                    pending.push(Pending { request, model: want.model, at: want.at, before });
-                    continue;
-                }
-                Orphan::Asked { .. } => continue,
-            };
+            let Orphan::Found { ped, touched, .. } = o else { continue };
             match verdict(claimed(ped), SETTLE) {
                 Verdict::LetGo if touched => let_go(m, ped),
                 Verdict::Delete if world::existence(m, ped) == Some(true) => {
@@ -808,18 +795,6 @@ impl Organizers {
                 _ => {}
             }
         }
-        pending
-    }
-
-    /// People the FasterMP before this one asked the game for: looked out for,
-    /// and removed as they come.
-    pub(crate) fn expect(&mut self, pending: Vec<Pending>) {
-        self.orphans.extend(pending.into_iter().map(|p| Orphan::Asked {
-            want: Want { at: p.at, heading: 0.0, model: p.model, preset: None, dressed: false, look: None },
-            before: p.before,
-            since: Instant::now(),
-            request: Some(p.request),
-        }));
     }
 
     pub(crate) fn report(&self) -> String {
@@ -1238,11 +1213,12 @@ impl Placed {
     }
 
     /// FasterMP unloading: no turn comes after this.
-    pub(crate) fn unload(&mut self, m: &Mod) -> Vec<Pending> {
-        let pending = self.by_owner.values_mut().flat_map(|set| set.unload(m)).collect();
+    pub(crate) fn unload(&mut self, m: &Mod) {
+        for set in self.by_owner.values_mut() {
+            set.unload(m);
+        }
         self.by_owner.clear();
         self.undress();
-        pending
     }
 
     pub(crate) fn report(&self) -> String {
@@ -1281,15 +1257,14 @@ fn ask(m: &Mod, w: &Want) -> Ask {
     let at = Vector3::new(w.at[0], w.at[1], w.at[2]);
     // A look made to measure may not be ready, or not be one.
     let (mut look, mut request) = (None, None);
-    let people = std::cell::Cell::new(0);
     let asked = choose(
         world::model_validity(m, w.model),
         || m.call(larp_mod_api::natives::IS_MODEL_A_PED, &larp_mod_api::Args::new().u64(w.model)).map(|r| r.bool()),
         || world::load_model(m, w.model),
-        || crate::pool::ped_snapshot().inspect(|all| people.set(all.len())),
+        crate::pool::ped_snapshot,
         || match w.look {
             None => world::request_ped_with_preset(m, w.model, at, w.heading, w.preset).0,
-            Some(key) => match crate::tailor::step(m, w.model, key, at, people.get()) {
+            Some(key) => match crate::tailor::step(m, w.model, key, at) {
                 crate::tailor::Step::Ready(number, name) => {
                     let asked = world::request_ped_made(m, w.model, at, w.heading, name);
                     if asked {
@@ -1397,8 +1372,9 @@ enum Found {
 /// The ped asked for: new since the request, of the model, at the spot, made
 /// by this script and by no other part of sixm (another player's copy, the
 /// shared people, a spawned one). Only when exactly one is: a passer-by is
-/// never this script's, and two that could be are both left alone.
-fn find(m: &Mod, w: &Want, before: &HashSet<Guid>, held: &HashSet<Guid>) -> Found {
+/// never this script's, and two that could be are both left alone. One made to
+/// measure, by this `request`, is also known by the look it was made from.
+fn find(m: &Mod, w: &Want, before: &HashSet<Guid>, held: &HashSet<Guid>, request: Option<u64>) -> Found {
     let Some(now) = crate::pool::ped_snapshot() else { return Found::None };
     let candidates: Vec<Guid> = fresh(now, before, held)
         .into_iter()
@@ -1408,6 +1384,7 @@ fn find(m: &Mod, w: &Want, before: &HashSet<Guid>, held: &HashSet<Guid>) -> Foun
                 && m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false)).is_some_and(|r| r.bool())
                 && !crate::puppets::is_puppet(g)
                 && !crate::is_ours(g)
+                && request.is_none_or(|r| crate::tailor::made_by(r, g))
         })
         .collect();
     pick(&candidates)
@@ -1505,13 +1482,6 @@ impl Organizers {
 impl Placed {
     pub(crate) fn stand(&mut self, owner: &str, want: Want, ped: Guid) {
         self.by_owner.entry(owner.to_owned()).or_default().stand(want, ped);
-    }
-
-    /// A person of `owner`'s in a look made to measure, asked of the game.
-    pub(crate) fn ask_made(&mut self, owner: &str, want: Want, before: HashSet<Guid>, request: u64) {
-        let mut o = Organizer::new(want);
-        o.state = State::Asked { before, since: Instant::now(), request: Some(request) };
-        self.by_owner.entry(owner.to_owned()).or_default().list.push(o);
     }
 
     /// Until when each of `owner`'s people no longer asked for waits for others.

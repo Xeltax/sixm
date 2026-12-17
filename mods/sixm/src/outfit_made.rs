@@ -96,7 +96,7 @@ pub(crate) fn pieces_of(list: &mlua::Table) -> Result<Vec<(u32, u32)>, String> {
 }
 
 /// A closed collection. [`Made::release`] once the ped is there, or given up on.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Made {
     handle: u32,
     /// What CREATE_PED takes it by.
