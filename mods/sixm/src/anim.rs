@@ -540,10 +540,37 @@ const MOVE_BLEND: f32 = 4.;
 /// Past this the left stick counts as walking.
 const STICK_MOVES: f32 = 0.35;
 
+/// Where W, A, S and D are on a US keyboard (scan codes), and those letters.
+/// The walking keys are in these places on every keyboard: Z, Q, S and D on a
+/// French one, where W does something else.
+const WASD: [(u32, u32); 4] = [(0x11, 0x57), (0x1E, 0x41), (0x1F, 0x53), (0x20, 0x44)];
+
+/// The key in that place, or the letter where the system can't tell.
+fn key_at((place, letter): (u32, u32), vk_at: impl Fn(u32) -> u32) -> u32 {
+    match vk_at(place) {
+        0 => letter,
+        key => key,
+    }
+}
+
+/// The virtual key in a place of the keyboard, in the player's layout.
+fn vk_at(scan: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyW};
+        // SAFETY: a lookup without pointers.
+        unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scan;
+        0
+    }
+}
+
 /// Whether the player asks to walk: W, A, S or D, or the left stick.
 fn moving_input(m: &Mod) -> bool {
-    const WASD: [u32; 4] = [0x57, 0x41, 0x53, 0x44];
-    WASD.iter().any(|&k| m.key_down(k))
+    WASD.iter().any(|&key| m.key_down(key_at(key, vk_at)))
         || crate::pad_source::sample(m).is_some_and(|p| p.left_x.hypot(p.left_y) > STICK_MOVES)
 }
 
@@ -963,6 +990,13 @@ mod tests {
         assert_eq!(hash_of("0x12A48AC7"), Some(0x12A4_8AC7));
         assert_eq!(hash_of("0xnothex"), None);
         assert_eq!(hash_of(""), None);
+    }
+
+    #[test]
+    fn walking_keys_are_places_not_letters() {
+        let french = |place| [(0x11, 0x5A), (0x1E, 0x51), (0x1F, 0x53), (0x20, 0x44)].iter().find(|k| k.0 == place).unwrap().1;
+        assert_eq!(WASD.map(|k| key_at(k, french)), [0x5A, 0x51, 0x53, 0x44], "Z, Q, S, D");
+        assert_eq!(WASD.map(|k| key_at(k, |_| 0)), [0x57, 0x41, 0x53, 0x44], "the letters where nothing tells");
     }
 
     #[test]
