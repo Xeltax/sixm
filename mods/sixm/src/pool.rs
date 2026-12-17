@@ -82,21 +82,36 @@ pub(crate) fn title_if_there() -> Option<usize> {
     found
 }
 
+/// [`title`] for ticks: one found before, or under larp's name for it. Never
+/// looks through memory.
+pub(crate) fn title_at_hand() -> Option<usize> {
+    if let Some(&found) = BASE.get() { return found; }
+    let base = named()?;
+    let _ = BASE.set(Some(base));
+    Some(base)
+}
+
+fn is_title(base: usize) -> bool {
+    [LOCK, UNLOCK, GUID_OF].iter().all(|(rva, code)| holds(base + rva, code))
+}
+
+/// The title under the name larp and its forks give it.
+fn named() -> Option<usize> {
+    // SAFETY: looks a loaded module up by name.
+    let base = unsafe { GetModuleHandleA(c"larp-image-b99f876b74d4a77f.dll".as_ptr().cast()) };
+    (base != 0 && is_title(base)).then_some(base)
+}
+
 /// Walks all of memory where the title has another name: not for ticks.
 fn find_title() -> Option<usize> {
-    let is = |base: usize| [LOCK, UNLOCK, GUID_OF].iter().all(|(rva, code)| holds(base + rva, code));
-    // SAFETY: looks a loaded module up by name.
-    let named = unsafe { GetModuleHandleA(c"larp-image-b99f876b74d4a77f.dll".as_ptr().cast()) };
-    if named != 0 && is(named) {
-        return Some(named);
-    }
+    if let Some(base) = named() { return Some(base); }
     // Under another name, or mapped by hand.
     let mut at = 0x1_0000;
     let mut last = 0;
     while let Some(r) = query(at) {
         if r.state != 0x1_0000 && r.allocation != last {
             last = r.allocation;
-            if is(last) {
+            if is_title(last) {
                 return Some(last);
             }
         }

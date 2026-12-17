@@ -104,7 +104,7 @@ fn slots(pool: &Pool, buf: &[u8; 52]) -> Option<Slots> {
 
 /// The pool's numbers as an event line, or why they can't be read.
 fn read_slots(pool: &Pool) -> Result<Slots, String> {
-    let base = crate::pool::title_if_there().ok_or("the title's image isn't loaded")?;
+    let base = crate::pool::title_at_hand().ok_or("the title's image isn't loaded")?;
     for &(rva, expected) in pool.signatures {
         let mut bytes = [0u8; LONGEST];
         let dst = &mut bytes[..expected.len()];
