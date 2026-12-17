@@ -43,6 +43,8 @@ const A_COLLECTION: u32 = 3;
 
 /// The most pieces in one look. A dressed ped of the game's own has about 40.
 pub(crate) const MOST_PIECES: usize = 64;
+/// The longest text of one: two hashes and the colon.
+const LONGEST: usize = 17;
 
 /// A piece and the state it is worn in, as `"c83bab95"` (its first state) or
 /// `"5f119040:1e2f0834"`.
@@ -74,6 +76,25 @@ pub(crate) fn pieces(list: &[String]) -> Result<Vec<(u32, u32)>, String> {
     if out.is_empty() { Err("no pieces".into()) } else { Ok(out) }
 }
 
+/// [`pieces`] of a list as a script gave it: how many there are, and how long
+/// each is, is looked at before any of it is copied.
+pub(crate) fn pieces_of(list: &mlua::Table) -> Result<Vec<(u32, u32)>, String> {
+    if list.raw_len() > MOST_PIECES {
+        return Err(format!("a look has at most {MOST_PIECES} pieces"));
+    }
+    let mut out = Vec::with_capacity(list.raw_len());
+    for i in 1..=list.raw_len() {
+        let Ok(mlua::Value::String(text)) = list.raw_get::<mlua::Value>(i) else {
+            return Err("pieces is a list of hex names".into());
+        };
+        if text.as_bytes().len() > LONGEST {
+            return Err("a piece is up to 8 hex digits, or two of those with a colon".into());
+        }
+        out.push(text.to_string_lossy());
+    }
+    pieces(&out)
+}
+
 /// A closed collection. [`Made::release`] once the ped is there, or given up on.
 #[derive(Debug)]
 pub(crate) struct Made {
@@ -94,6 +115,11 @@ pub(crate) enum NotMade {
 }
 
 impl Made {
+    #[cfg(test)]
+    pub(crate) fn for_test(name: [u32; 3]) -> Self {
+        Made { handle: name[0], name }
+    }
+
     pub(crate) fn release(self, m: &Mod) {
         m.call(RELEASE, &Args::new().uint(self.handle));
     }
@@ -168,6 +194,16 @@ mod tests {
         let many: Vec<String> = (1..=MOST_PIECES as u32 + 1).map(|i| format!("{i:x}")).collect();
         assert_eq!(pieces(&many[..MOST_PIECES]).unwrap().len(), MOST_PIECES);
         assert!(pieces(&many).is_err());
+    }
+
+    #[test]
+    fn a_list_too_long_or_too_big_is_refused_before_it_is_read() {
+        let lua = mlua::Lua::new();
+        let list = |code: &str| pieces_of(&lua.load(code).eval().unwrap());
+        assert_eq!(list("{'c83bab95', '5f119040:1e2f0834'}").unwrap().len(), 2);
+        assert!(list("table.create(65, '1')").unwrap_err().contains("at most"));
+        assert!(list("{string.rep('1', 1000000)}").is_err());
+        assert!(list("{12}").is_err() && list("{'1', {}}").is_err() && list("{}").is_err());
     }
 
     #[test]

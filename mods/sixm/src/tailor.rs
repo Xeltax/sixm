@@ -75,8 +75,10 @@ enum HelperState {
 struct Shop {
     orders: BTreeMap<u64, Order>,
     helpers: Vec<Helper>,
-    /// Looks whose ped has been asked of the game and isn't here yet.
+    /// Looks whose ped has been asked of the game and isn't here yet, each
+    /// under the number of its request.
     fresh: Vec<(u64, Made, Instant)>,
+    requests: u64,
     /// Looks of peds that are here, and when each was last seen.
     worn: Vec<(Made, Guid, Instant)>,
     looked: Option<Instant>,
@@ -137,8 +139,10 @@ pub(crate) fn failed(key: u64) -> Option<Failed> {
 pub(crate) enum Step {
     /// Not yet: ask again next frame.
     Wait,
-    /// What CREATE_PED takes the look by. [`worn_by`] says whose it became.
-    Ready([u32; 3]),
+    /// The number of this request, and what CREATE_PED takes the look by. One
+    /// made for this request alone: [`worn_by`] says whose it became, or
+    /// [`refused`] that the game made nobody.
+    Ready(u64, [u32; 3]),
     Failed(&'static str),
 }
 
@@ -195,8 +199,9 @@ impl Shop {
         let (why, unknown) = match made::make(m, &order.pieces) {
             Ok(look) => {
                 let name = look.name;
-                shop.fresh.push((key, look, now));
-                return Step::Ready(name);
+                shop.requests += 1;
+                shop.fresh.push((shop.requests, look, now));
+                return Step::Ready(shop.requests, name);
             }
             Err(made::NotMade::Unknown(_)) if since.elapsed() < CATALOGUE_WAIT => {
                 return Step::Wait;
@@ -213,13 +218,28 @@ impl Shop {
     }
 }
 
-/// `ped` came, in the look `key`: it is kept for as long as they are there.
-pub(crate) fn worn_by(key: u64, ped: Guid) {
+/// `ped` came, of this `request`: its look is kept for as long as they are there.
+pub(crate) fn worn_by(request: u64, ped: Guid) {
     if let Some(shop) = shop().as_mut()
-        && let Some(i) = shop.fresh.iter().position(|f| f.0 == key)
+        && let Some(look) = shop.claim(request)
     {
-        let (_, look, _) = shop.fresh.remove(i);
         shop.worn.push((look, ped, Instant::now()));
+    }
+}
+
+/// The game made nobody for this `request`: its look goes back at once.
+pub(crate) fn refused(m: &Mod, request: u64) {
+    let look = shop().as_mut().and_then(|s| s.claim(request));
+    if let Some(look) = look {
+        look.release(m);
+    }
+}
+
+impl Shop {
+    /// The look made for this request, and for no other that is like it.
+    fn claim(&mut self, request: u64) -> Option<Made> {
+        let i = self.fresh.iter().position(|f| f.0 == request)?;
+        Some(self.fresh.remove(i).1)
     }
 }
 
@@ -316,11 +336,11 @@ impl Shop {
                 ));
             }
         }
-        for (key, look, since) in std::mem::take(&mut shop.fresh) {
+        for (request, look, since) in std::mem::take(&mut shop.fresh) {
             if since.elapsed() > UNCLAIMED {
                 look.release(m)
             } else {
-                shop.fresh.push((key, look, since))
+                shop.fresh.push((request, look, since))
             }
         }
     }
@@ -348,9 +368,13 @@ fn arrived(m: &Mod, model: u64, at: Vector3, before: &HashSet<Guid>) -> Option<G
 }
 
 /// Sixm unloading: no turn comes after this. The people themselves have been
-/// sent away just before.
+/// sent away just before, and every look goes back with them: nobody would
+/// give it back later.
 pub(crate) fn unload(m: &Mod) {
     let Some(shop) = shop().take() else { return };
+    for look in shop.fresh.into_iter().map(|f| f.1).chain(shop.worn.into_iter().map(|w| w.0)) {
+        look.release(m);
+    }
     for h in shop.helpers {
         if let HelperState::Here { ped, .. } = h.state {
             world::delete(m, ped, false);
@@ -377,6 +401,18 @@ mod tests {
         shop().as_mut().unwrap().orders.get_mut(&one).unwrap().failed = Some(lacks.clone());
         assert_eq!(failed(one), Some(lacks));
         assert_eq!(failed(other), None);
+    }
+
+    #[test]
+    fn each_request_has_the_look_made_for_it() {
+        let look = |n| Made::for_test([n, n, 3]);
+        let now = Instant::now();
+        // Two requests alike, the first of which the game refused.
+        let mut shop = Shop { fresh: vec![(1, look(1), now), (2, look(2), now)], ..Shop::default() };
+        assert_eq!(shop.claim(2).map(|l| l.name[0]), Some(2), "the first one alike was taken");
+        assert!(shop.claim(2).is_none());
+        assert_eq!(shop.claim(1).map(|l| l.name[0]), Some(1));
+        assert!(shop.fresh.is_empty());
     }
 
     #[test]

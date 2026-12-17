@@ -148,8 +148,7 @@ fn parse_within(
         let look = match t.get::<Value>("pieces")? {
             Value::Nil => None,
             Value::Table(list) => {
-                let list = list.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>()?;
-                Some(crate::outfit::made::pieces(&list).map_err(|e| mlua::Error::runtime(format!("pieces: {e}")))?)
+                Some(crate::outfit::made::pieces_of(&list).map_err(|e| mlua::Error::runtime(format!("pieces: {e}")))?)
             }
             _ => return Err(mlua::Error::runtime("pieces is a list of hex names")),
         };
@@ -189,8 +188,9 @@ pub(crate) fn may_change(last: Option<Instant>, now: Instant) -> bool {
 enum State {
     /// Not here: too far, or waiting its turn.
     Away,
-    /// Asked of the game; the peds there before.
-    Asked { before: HashSet<Guid>, since: Instant },
+    /// Asked of the game; the peds there before, and the number of the
+    /// request with `tailor` for a look made to measure.
+    Asked { before: HashSet<Guid>, since: Instant, request: Option<u64> },
     /// Here, since; held once settled.
     Here { ped: Guid, since: Instant, held: bool },
     Failed { since: Instant },
@@ -259,14 +259,14 @@ impl Organizer {
 /// has passed since, unless another part of sixm has them by then). `touched`:
 /// they stood as an organizer, so there is something of ours to undo.
 enum Orphan {
-    Asked { want: Want, before: HashSet<Guid>, since: Instant },
+    Asked { want: Want, before: HashSet<Guid>, since: Instant, request: Option<u64> },
     Found { ped: Guid, found: Instant, touched: bool },
 }
 
 /// An organizer's state given up: what is left to remove.
 fn leave(want: Want, state: State) -> Option<Orphan> {
     match state {
-        State::Asked { before, since } => Some(Orphan::Asked { want, before, since }),
+        State::Asked { before, since, request } => Some(Orphan::Asked { want, before, since, request }),
         State::Here { ped, since, .. } => Some(Orphan::Found { ped, found: since, touched: true }),
         State::Away | State::Failed { .. } => None,
     }
@@ -386,6 +386,11 @@ impl Organizers {
         let mut leaving = Vec::new();
         for o in &mut self.list {
             let gap = distance(o.want.at, me);
+            // Who stays until the next one comes goes when the player leaves,
+            // whether that one is on its way or could not be made.
+            if let Some((ped, found)) = o.before.take_if(|b| gap > FAR || world::existence(m, b.0) == Some(false)) {
+                leaving.push(Orphan::Found { ped, found, touched: true });
+            }
             o.state = match std::mem::replace(&mut o.state, State::Away) {
                 State::Here { ped, .. } if claimed(ped) => {
                     // Not ours after all: let go, as it was, and not deleted.
@@ -416,14 +421,14 @@ impl Organizers {
                     State::Here { ped, since, held: held || since.elapsed() >= SETTLE }
                 }
                 State::Away if gap <= NEAR && !asking => match ask(m, &o.want) {
-                    Ask::Asked(before) => {
+                    Ask::Asked(before, request) => {
                         asking = true;
                         // The two would push each other off the spot.
                         if let Some((old, _)) = o.before {
                             let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(old).bool(false).bool(false));
                             let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(old).bool(true));
                         }
-                        State::Asked { before, since: Instant::now() }
+                        State::Asked { before, since: Instant::now(), request }
                     }
                     Ask::Loading => State::Away,
                     Ask::Refused(why) => {
@@ -440,11 +445,11 @@ impl Organizers {
                         State::Failed { since: Instant::now() }
                     }
                 },
-                State::Asked { before, since } => match find(m, &o.want, &before, &held) {
+                State::Asked { before, since, request } => match find(m, &o.want, &before, &held) {
                     Found::One(ped) => {
                         settle(m, ped, o.want.heading);
-                        if let Some(look) = o.want.look {
-                            crate::tailor::worn_by(look, ped);
+                        if let Some(request) = request {
+                            crate::tailor::worn_by(request, ped);
                             look_ahead(m, ped);
                         }
                         if let Some((old, found)) = o.before.take() {
@@ -461,16 +466,18 @@ impl Organizers {
                         // Not certain which is ours: none is touched.
                         self.failed += 1;
                         asking = false;
+                        stands_on(m, o.before);
                         m.log(&format!("race: {n} people could be the organizer at {:?}: left out for now", o.want.at));
                         State::Failed { since: Instant::now() }
                     }
                     Found::None if since.elapsed() > FIND_FOR => {
                         self.failed += 1;
                         asking = false;
+                        stands_on(m, o.before);
                         m.log(&format!("race: no organizer came at {:?} (model {:016x})", o.want.at, o.want.model));
                         State::Failed { since: Instant::now() }
                     }
-                    Found::None => State::Asked { before, since },
+                    Found::None => State::Asked { before, since, request },
                 },
                 State::Failed { since } if retry_due(since.elapsed()) => State::Away,
                 other => other,
@@ -524,11 +531,11 @@ impl Organizers {
         let held = self.held_with_others();
         for o in std::mem::take(&mut self.orphans) {
             let keep = match o {
-                Orphan::Asked { want, before, since } => match find(m, &want, &before, &held) {
+                Orphan::Asked { want, before, since, request } => match find(m, &want, &before, &held) {
                     // Found: kept a while, in case it is a copy not yet registered.
                     Found::One(ped) => {
-                        if let Some(look) = want.look {
-                            crate::tailor::worn_by(look, ped);
+                        if let Some(request) = request {
+                            crate::tailor::worn_by(request, ped);
                             // Beside the one that took its place: not to be seen.
                             show(m, ped, false);
                         }
@@ -539,7 +546,7 @@ impl Organizers {
                         m.log(&format!("race: {n} people could be an organizer no longer wanted at {:?}: left", want.at));
                         None
                     }
-                    Found::None => (since.elapsed() <= FIND_FOR).then_some(Orphan::Asked { want, before, since }),
+                    Found::None => (since.elapsed() <= FIND_FOR).then_some(Orphan::Asked { want, before, since, request }),
                 },
                 Orphan::Found { ped, found, touched } => {
                     if world::existence(m, ped) == Some(false) || held.contains(&ped) {
@@ -1084,8 +1091,9 @@ impl Placed {
 
 /// What came of asking for a person.
 enum Ask {
-    /// Asked of the game; the peds there before.
-    Asked(HashSet<Guid>),
+    /// Asked of the game; the peds there before, and the number of the
+    /// request with `tailor` for a look made to measure.
+    Asked(HashSet<Guid>, Option<u64>),
     /// The model is still on its way: try again next frame.
     Loading,
     /// Not to be asked again for a while, and why.
@@ -1098,7 +1106,7 @@ enum Ask {
 fn ask(m: &Mod, w: &Want) -> Ask {
     let at = Vector3::new(w.at[0], w.at[1], w.at[2]);
     // A look made to measure may not be ready, or not be one.
-    let mut look = None;
+    let (mut look, mut request) = (None, None);
     let asked = choose(
         world::model_validity(m, w.model),
         || m.call(larp_mod_api::natives::IS_MODEL_A_PED, &larp_mod_api::Args::new().u64(w.model)).map(|r| r.bool()),
@@ -1107,7 +1115,15 @@ fn ask(m: &Mod, w: &Want) -> Ask {
         || match w.look {
             None => world::request_ped_with_preset(m, w.model, at, w.heading, w.preset).0,
             Some(key) => match crate::tailor::step(m, w.model, key, at) {
-                crate::tailor::Step::Ready(name) => world::request_ped_made(m, w.model, at, w.heading, name),
+                crate::tailor::Step::Ready(number, name) => {
+                    let asked = world::request_ped_made(m, w.model, at, w.heading, name);
+                    if asked {
+                        request = Some(number);
+                    } else {
+                        crate::tailor::refused(m, number);
+                    }
+                    asked
+                }
                 crate::tailor::Step::Wait => {
                     look = Some(Ask::Loading);
                     false
@@ -1119,7 +1135,10 @@ fn ask(m: &Mod, w: &Want) -> Ask {
             },
         },
     );
-    look.unwrap_or(asked)
+    match look.unwrap_or(asked) {
+        Ask::Asked(before, _) => Ask::Asked(before, request),
+        other => other,
+    }
 }
 
 /// What to do about a person asked for, given the game's answers, each asked
@@ -1150,7 +1169,7 @@ fn choose(
     };
     let before: HashSet<Guid> = snapshot.into_iter().collect();
     if request() {
-        Ask::Asked(before)
+        Ask::Asked(before, None)
     } else {
         Ask::Refused("the game would not make one")
     }
@@ -1257,6 +1276,13 @@ fn keep_in_place(m: &Mod, ped: Guid, at: [f32; 3]) {
     }
 }
 
+/// Nobody came to take the place of the one there before: solid again.
+fn stands_on(m: &Mod, before: Option<(Guid, Instant)>) {
+    if let Some((ped, _)) = before {
+        let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(true).bool(true));
+    }
+}
+
 /// Someone shown for their face looks straight ahead, not at passers-by.
 fn look_ahead(m: &Mod, ped: Guid) {
     let _ = m.call(AMBIENT_LOOKS, &Args::new().guid(ped).bool(false));
@@ -1291,7 +1317,7 @@ impl Organizers {
     /// An organizer whose person is being asked of the game.
     pub(crate) fn ask_for_test(&mut self, want: Want) {
         let mut o = Organizer::new(want);
-        o.state = State::Asked { before: HashSet::new(), since: Instant::now() };
+        o.state = State::Asked { before: HashSet::new(), since: Instant::now(), request: None };
         self.list.push(o);
     }
 }
@@ -1338,7 +1364,7 @@ mod tests {
         assert!(gone.into_iter().all(|o| o.before.is_none() && leave(o.want, o.state).is_none()));
         // And another, before the second came: that one is looked out for,
         // and the first still stays.
-        list[0].state = State::Asked { before: HashSet::new(), since: now };
+        list[0].state = State::Asked { before: HashSet::new(), since: now, request: None };
         let (list, gone, _) = arrange(list, &[face(3)]);
         assert_eq!(list[0].before.map(|b| b.0), Some(guid(1)));
         assert!(matches!(gone[0].state, State::Asked { .. }) && gone[0].before.is_none());
@@ -1511,7 +1537,7 @@ mod tests {
         assert!(race.asking());
         let mut gone = Organizers::default();
         let since = Instant::now();
-        gone.orphans.push(Orphan::Asked { want: spot(2.0), before: HashSet::new(), since });
+        gone.orphans.push(Orphan::Asked { want: spot(2.0), before: HashSet::new(), since, request: None });
         assert!(gone.asking());
         assert!(!Organizers::default().asking());
     }
@@ -1543,7 +1569,7 @@ mod tests {
         let ped = Guid { low: 1, high: 2 };
         let found = Instant::now();
         assert!(matches!(leave(spot(0.0), State::Here { ped, since: found, held: true }), Some(Orphan::Found { ped: p, found: f, touched: true }) if p == ped && f == found));
-        assert!(matches!(leave(spot(0.0), State::Asked { before: HashSet::new(), since: found }), Some(Orphan::Asked { .. })));
+        assert!(matches!(leave(spot(0.0), State::Asked { before: HashSet::new(), since: found, request: None }), Some(Orphan::Asked { .. })));
         assert!(leave(spot(0.0), State::Away).is_none());
         assert!(leave(spot(0.0), State::Failed { since: found }).is_none());
     }
@@ -1629,7 +1655,7 @@ mod tests {
         assert!(matches!(choose(Some(true), || Some(true), || true, || None, || true), Ask::Refused(_)));
         assert!(matches!(choose(None, || Some(true), || true, people, || false), Ask::Refused("the game would not make one")));
         // Loaded and made: asked, with the people there before.
-        let Ask::Asked(before) = choose(Some(true), || Some(true), || true, people, || true) else { panic!("not asked") };
+        let Ask::Asked(before, None) = choose(Some(true), || Some(true), || true, people, || true) else { panic!("not asked") };
         assert_eq!(before, HashSet::from([guid]));
         // A refused request waits out `RETRY_AFTER` and then is asked again.
         assert!(!retry_due(Duration::ZERO));
