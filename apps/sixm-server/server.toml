@@ -16,7 +16,7 @@ open_port = true
 # The UDP port it listens on.
 bind = "0.0.0.0:30120"
 max_players = 32
-# Everyone plays on this server's own SixM build: a game on another build,
+# Everyone plays on this server's own FasterMP build: a game on another build,
 # newer or older, changes to this one by itself and joins again. false, or
 # choosing a min_build below, lets other builds in.
 # same_build = true
@@ -49,6 +49,7 @@ ambient = true     # the game's people and traffic
 empty_world = false
 nameplates = true  # players' names, health and armour over their heads; false hides them in every game that can
 wanted = true      # free roam: wanted levels and police (never during races); false: no police, as before
+cops = true        # free roam: the game's police cars and officers on the streets; false: no new ones (for servers with player police)
 compact_voice = true # voice: Opus alone to games that agree (about a quarter of the bytes); false: every frame whole, as before
 traffic = 0.6      # free roam: 0 stops new traffic, 1 is normal
 people = 1.0       # free roam: 0 stops new pedestrians, 1 is normal
@@ -97,7 +98,7 @@ trust = []         # other signers' keys (hex) whose passes are taken, besides t
 # (the keys in admins.txt) or "off". The server refuses closed share/drop itself.
 cars = "all"     # car, share, directcars, drop
 people = "all"   # spawn, clone, walker, find, walk, stop, obey, health, del
-moves = "all"    # SixM's own tp, spawnpoint
+moves = "all"    # FasterMP's own tp, spawnpoint
 code = "all"     # eval, execute, nui press
 tests = "all"    # loopback, fakelook, marker, notice
 
@@ -130,8 +131,8 @@ bold = false
 name = "my sixm server"
 description = ""
 tags = []          # e.g. ["eu", "chill"]
-# A picture for the list instead of the initials (kept by the list, not
-# drawn by the site or F8 yet): a square PNG in this
+# A picture for F8 instead of the initials (the list site doesn't
+# draw it yet): a square PNG in this
 # folder, 128x128 recommended, at most 256x256 and 16 KiB
 # (docs/hosting/server-toml.md, "Server icon").
 # icon = "icon.png"

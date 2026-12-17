@@ -4,8 +4,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-const MAX_MAPS: usize = 16;
-const MAX_BYTES: usize = 512 * 1024;
+const MAX_MAPS: usize = sixm_script::content::MAX_MAPS;
+const MAX_BYTES: usize = sixm_script::content::MAX_MAP_BYTES;
 const MAX_ENTRIES: usize = 2048;
 
 #[derive(Deserialize)]

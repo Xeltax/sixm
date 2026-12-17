@@ -221,6 +221,9 @@ pub struct World {
     /// Other players' names, health and armour over their heads: `Some(false)` hides them in every game that reads this (older games still show them). `None` leaves each player's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nameplates: Option<bool>,
+    /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cops: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool { !value }
@@ -265,7 +268,7 @@ impl World {
 
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None, cops: None }
     }
 }
 
@@ -3154,6 +3157,22 @@ mod weather_compat {
         let ServerMsg::Welcome { world, .. } = serde_json::from_str(welcome).unwrap() else { panic!("not a welcome") };
         assert_eq!(world.nameplates, Some(false));
     }
+
+    #[test]
+    fn street_police_are_one_optional_field_both_ways() {
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":true}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.cops, None, "an older server says nothing");
+        assert!(serde_json::to_value(w).unwrap().get("cops").is_none(), "nothing new is sent unless set");
+        w.cops = Some(false);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["cops"], false);
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        #[derive(Deserialize)]
+        struct Legacy { hour: u8, ambient: bool }
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.hour, l.ambient), (9, true), "an older game skips it");
+    }
 }
 
 /// Who may use a family of the F9 console's tools on a server: `[console]`
@@ -3187,7 +3206,7 @@ pub struct ConsoleAccess {
     pub cars: Access,
     /// `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`.
     pub people: Access,
-    /// SixM's own `tp` (a resource's `/tp` keeps its own rules), `spawnpoint`.
+    /// FasterMP's own `tp` (a resource's `/tp` keeps its own rules), `spawnpoint`.
     pub moves: Access,
     /// `eval`, `execute`, `nui press`.
     pub code: Access,

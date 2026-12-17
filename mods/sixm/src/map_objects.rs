@@ -212,14 +212,11 @@ pub(crate) fn parse(text: &str) -> Option<(Vec<Spec>, Vec<HideSpec>)> {
 }
 
 /// The map files of a resource that starts: its objects from now on, in
-/// place of any it had (`files` is the bundle's, path to text).
+/// place of any it had (`files`: the declared map files, path to text).
 pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a String, &'a String)>) {
     let mut specs = Vec::new();
     let mut hides = Vec::new();
     for (path, text) in files {
-        if !(path.starts_with("maps/") && path.ends_with(".map.json")) {
-            continue;
-        }
         match parse(text) {
             Some((s, h)) => {
                 specs.extend(s);
@@ -281,19 +278,28 @@ pub fn release(owner: &str) {
 }
 
 /// The player leaves the server: every object goes and every hide is taken
-/// back, now.
+/// back, now. Requests still open are given up: their models released, and an
+/// object that turns up for one later is deleted (the late list outlives this).
 pub fn clear(m: &Mod) {
-    let (shown, hidden): (Vec<Guid>, Vec<HideSpec>) = with(|p| {
+    let now = Instant::now();
+    let (shown, hidden, models): (Vec<Guid>, Vec<HideSpec>, Vec<u64>) = with(|p| {
         let g = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
         let h = p.hides.iter().filter(|h| h.made.is_some()).map(|h| h.spec).collect();
-        *p = Placer::default();
-        (g, h)
+        let open = p.entries.iter().filter(|e| matches!(e.state, State::Asked(_) | State::Loading(_)));
+        let models = open.clone().map(|e| e.spec.model).collect();
+        let mut late = std::mem::take(&mut p.late);
+        late.extend(open.filter(|e| matches!(e.state, State::Asked(_))).map(|e| (e.spec, now)));
+        *p = Placer { late, ..Placer::default() };
+        (g, h, models)
     });
     for g in shown {
         world::delete_object(m, g);
     }
     for h in hidden {
         unhide(m, &h);
+    }
+    for model in models {
+        unload(m, model);
     }
 }
 
@@ -380,10 +386,21 @@ fn object_model(m: &Mod, model: u64) -> Option<bool> {
     Some(!m.call(n::IS_MODEL_A_PED, &one)?.bool() && !m.call(n::IS_MODEL_A_VEHICLE, &one)?.bool())
 }
 
-/// Another request of the same model near `s` still open: the two could find each other's object.
-fn crowded(p: &Placer, s: &Spec) -> bool {
+/// Another request of the same model near entry `me` still open (asked, an earlier entry
+/// loading, or given up on but maybe still coming): the two could find each other's object.
+/// Loading entries only hold back later ones, so neighbours that load together go in turn.
+fn crowded(p: &Placer, me: usize) -> bool {
+    crowded_in(&p.entries, &p.late, me)
+}
+
+fn crowded_in(entries: &[Entry], late: &[(Spec, Instant)], me: usize) -> bool {
+    let s = &entries[me].spec;
     let near = |o: &Spec| o.model == s.model && dist(o.pos, v3(s.pos)) <= 2.0 * FIND_WITHIN;
-    p.entries.iter().any(|e| matches!(e.state, State::Asked(_)) && near(&e.spec)) || p.late.iter().any(|(o, _)| near(o))
+    entries.iter().enumerate().any(|(i, e)| {
+        i != me
+            && (matches!(e.state, State::Asked(_)) || (i < me && matches!(e.state, State::Loading(_))))
+            && near(&e.spec)
+    }) || late.iter().any(|(o, _)| near(o))
 }
 
 fn unload(m: &Mod, model: u64) {
@@ -404,7 +421,9 @@ fn settle(m: &Mod, g: Guid, s: &Spec) {
 /// Looks at the entries every [`LOOK_EVERY`]: makes, finds, keeps and removes.
 pub fn tick(m: &Mod, now: Instant) {
     with(|p| {
-        if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY) || (p.entries.is_empty() && p.hides.is_empty() && p.leaving.is_empty()) {
+        if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY)
+            || (p.entries.is_empty() && p.hides.is_empty() && p.leaving.is_empty() && p.late.is_empty())
+        {
             return;
         }
         p.looked = Some(now);
@@ -521,8 +540,10 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         }
     }
     p.check_from = (p.check_from + CHECK_A_LOOK) % len.max(1);
-    // Asked or loading: found, loaded, or given up for a while.
+    // Asked or loading: found, loaded, or given up for a while. Asks this look, all told: at
+    // most ASK_A_LOOK.
     let mut busy = 0;
+    let mut asks = 0;
     for i in 0..len {
         let spec = p.entries[i].spec;
         match p.entries[i].state {
@@ -541,10 +562,18 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                 }
             }
             State::Loading(since) => {
-                if world::load_model(m, spec.model) {
+                if !in_reach(dist(spec.pos, me), spec.distance, false) {
+                    // Gone out of reach while it loaded.
+                    unload(m, spec.model);
+                    p.entries[i].state = State::Away;
+                } else if asks >= ASK_A_LOOK || crowded(p, i) {
+                    // Its turn comes at a later look.
+                    busy += 1;
+                } else if world::load_model(m, spec.model) {
                     let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
                     if site_empty(m, &spec, &taken) {
                         ask(m, &spec);
+                        asks += 1;
                         p.entries[i].state = State::Asked(now);
                         busy += 1;
                     } else {
@@ -571,24 +600,28 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
         .collect();
     let room = SHOWN_MAX.saturating_sub(shown_now + busy);
-    for i in pick(wanted, room, ASK_A_LOOK) {
+    for i in pick(wanted, room, ASK_A_LOOK.saturating_sub(asks)) {
         let spec = p.entries[i].spec;
-        if !world::model_valid(m, spec.model) {
-            m.log(&format!("map objects: [{}] the game has no model {:016x}", p.entries[i].owner, spec.model));
-            for e in p.entries.iter_mut().filter(|e| e.spec.model == spec.model) {
-                e.state = State::Refused;
+        // Only this entry is refused; one the game didn't answer for is tried again later.
+        match (world::model_validity(m, spec.model), object_model(m, spec.model)) {
+            (Some(true), Some(true)) => {}
+            (Some(false), _) => {
+                m.log(&format!("map objects: [{}] the game has no model {:016x}", p.entries[i].owner, spec.model));
+                p.entries[i].state = State::Refused;
+                continue;
             }
-            continue;
-        }
-        if object_model(m, spec.model) == Some(false) {
-            m.log(&format!("map objects: [{}] {:016x} is a person's or a car's model, not an object's", p.entries[i].owner, spec.model));
-            for e in p.entries.iter_mut().filter(|e| e.spec.model == spec.model) {
-                e.state = State::Refused;
+            (_, Some(false)) => {
+                m.log(&format!("map objects: [{}] {:016x} is a person's or a car's model, not an object's", p.entries[i].owner, spec.model));
+                p.entries[i].state = State::Refused;
+                continue;
             }
-            continue;
+            _ => {
+                p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                continue;
+            }
         }
         // Never beside an open request of the same model, never where something of it stands.
-        if crowded(p, &spec) {
+        if crowded(p, i) {
             continue;
         }
         let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
@@ -709,5 +742,25 @@ mod tests {
         p.entries.push(entry("a", 3));
         assert!(!leaves(&p.leaving, "a", 3));
         assert_eq!(p.leaving.len(), 2, "{:?}", p.leaving);
+    }
+
+    #[test]
+    fn neighbours_of_one_model_go_in_turn() {
+        let now = Instant::now();
+        let spec = |x: f32, model: u64| Spec { model, pos: [x, 0.0, 0.0], rotation: [0.0; 3], solid: true, frozen: true, distance: 100.0 };
+        let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), generation: 1, spec: spec(x, model), state };
+        // Two loading side by side: the first goes, the second waits for it.
+        let e = vec![entry(0.0, 7, State::Loading(now)), entry(1.0, 7, State::Loading(now))];
+        assert!(!crowded_in(&e, &[], 0));
+        assert!(crowded_in(&e, &[], 1));
+        // An asked one holds back every neighbour; another model or a far one doesn't.
+        let e = vec![entry(0.0, 7, State::Away), entry(1.0, 7, State::Asked(now)), entry(1.0, 8, State::Away), entry(9.0, 7, State::Away)];
+        assert!(crowded_in(&e, &[], 0));
+        assert!(!crowded_in(&e, &[], 2));
+        assert!(!crowded_in(&e, &[], 3));
+        // A given-up request may still bring its object: it holds back too.
+        let e = vec![entry(0.0, 7, State::Away)];
+        assert!(crowded_in(&e, &[(spec(0.5, 7), now)], 0));
+        assert!(!crowded_in(&e, &[(spec(0.5, 8), now)], 0));
     }
 }

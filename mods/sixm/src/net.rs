@@ -17,8 +17,8 @@
 //! the same connection: fights and the world ([`crate::combat`]) and shared
 //! objects ([`crate::objects`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use std::io::Write;
@@ -39,16 +39,16 @@ fn refusal_text(reason: &str) -> &str {
         "Character name registry unavailable. Try again later." => "Name service down. Tell the host and try later.",
         r if r.starts_with("Banned: ") => "Banned. Check the console and contact the host.",
         r if r.starts_with("your sixm is older than this server's (protocol ") =>
-            "Old client. Update SixM and restart the game.",
+            "Old client. Update FasterMP and restart the game.",
         r if r.starts_with("this server runs an older sixm (protocol ") =>
-            "Old server. Ask the host to update SixM.",
+            "Old server. Ask the host to update FasterMP.",
         r if (r.starts_with("Your SixM (build ") && r.contains(" is older than build "))
             || r.starts_with("Your SixM is older than build ") =>
-            "Build check failed. Update SixM and restart.",
+            "Build check failed. Update FasterMP and restart.",
         r if r.starts_with("protocol: refusing ") =>
             "Join data too large. Tell the host the sizes.",
         r if larp_net::same_build::wanted(r).is_some() =>
-            "Server runs another SixM build. See the console.",
+            "Server on another FasterMP build. See console.",
         _ => reason,
     }
 }
@@ -93,8 +93,8 @@ fn join_help_fits_the_browser_and_preserves_name_setup() {
         ("Your SixM (build 1) is older than build 2.", "Update"),
         ("Your SixM is older than build 2.", "Update"),
         ("protocol: refusing welcome: 10 bytes (limit 9)", "sizes"),
-        (larp_net::same_build::refusal(193, Some(195)).as_str(), "another SixM build"),
-        (larp_net::same_build::refusal(195, None).as_str(), "another SixM build"),
+        (larp_net::same_build::refusal(193, Some(195)).as_str(), "another FasterMP build"),
+        (larp_net::same_build::refusal(195, None).as_str(), "another FasterMP build"),
     ] {
         let hint = refusal_text(reason);
         assert!(hint.len() <= 50 && hint.contains(action), "{hint}");
@@ -158,7 +158,7 @@ impl JoinProgress {
             return None;
         }
         *next = reached;
-        Some(format!("SixM: {label} for {} seconds so far", seconds[reached - 1]))
+        Some(format!("FasterMP: {label} for {} seconds so far", seconds[reached - 1]))
     }
 }
 
@@ -174,13 +174,13 @@ fn join_feedback_uses_elapsed_events_only() {
     // A direct switch while the first toast is visible starts a new clock.
     progress = Admission(at(7), false, 0);
     assert_eq!(progress.milestone(at(9)), None);
-    assert_eq!(toast, "SixM: Tried to join for 5 seconds so far");
-    assert_eq!(progress.milestone(at(42)).unwrap(), "SixM: Tried to join for 29 seconds so far");
+    assert_eq!(toast, "FasterMP: Tried to join for 5 seconds so far");
+    assert_eq!(progress.milestone(at(42)).unwrap(), "FasterMP: Tried to join for 29 seconds so far");
     assert_eq!(progress.milestone(at(43)), None);
     progress = Backoff(at(44), 0);
     assert_eq!(progress.milestone(at(54)), None);
-    assert_eq!(progress.milestone(at(55)).unwrap(), "SixM: Waited to reconnect for 11 seconds so far");
-    assert_eq!(progress.milestone(at(67)).unwrap(), "SixM: Waited to reconnect for 23 seconds so far");
+    assert_eq!(progress.milestone(at(55)).unwrap(), "FasterMP: Waited to reconnect for 11 seconds so far");
+    assert_eq!(progress.milestone(at(67)).unwrap(), "FasterMP: Waited to reconnect for 23 seconds so far");
     progress = Admission(at(74), true, 0);
     let retry = progress.milestone(at(79)).unwrap();
     // Admission, refusal and cancel all end feedback, even before expiry.
@@ -192,7 +192,7 @@ fn join_feedback_uses_elapsed_events_only() {
     }
     progress.cancel();
     assert_eq!(progress.milestone(at(80)), None);
-    assert_eq!(retry, "SixM: Tried to reconnect for 5 seconds so far");
+    assert_eq!(retry, "FasterMP: Tried to reconnect for 5 seconds so far");
     assert_eq!(progress.milestone(at(200)), None);
 }
 
@@ -283,7 +283,7 @@ fn a_server_never_reached_is_given_up_after_three_tries() {
 fn give_up_text(addr: &str) -> String {
     format!("{addr} didn't answer {GIVE_UP_AFTER} tries in a row, so the game stopped trying. \
              Pick a server with players in the server list (F8). If none of them answers either, \
-             let the game (larp.exe or your runner) through your firewall: SixM uses UDP.")
+             let the game (larp.exe or your runner) through your firewall: FasterMP uses UDP.")
 }
 
 #[test]
@@ -387,6 +387,43 @@ fn only_an_accepted_join_replaces_the_last_destination_and_pin() {
     assert_eq!(last.as_deref(), Some("B second"));
     assert_eq!(joined_note(&accepted, Some("C"), None).as_deref(), Some("C"));
     assert_eq!(joined_note(&accepted, None, None), None);
+}
+
+/// `mod sixm reconnect`: leave and join again the server in use, or else the
+/// one joined last, with the same certificate pin and Fluxer choice. The same
+/// path as joining another server, so nothing of the old session is kept.
+pub fn reconnect(m: &Mod) -> Result<String, String> {
+    let (server, pin, share) = {
+        let n = net();
+        (n.server.clone(), n.pin.clone(), n.share_fluxer)
+    };
+    let (addr, pin, share) = match server {
+        Some(addr) => (addr, pin, share),
+        None => {
+            let last = std::fs::read_to_string(m.data_dir().join(LAST_FILE)).unwrap_or_default();
+            let (addr, pin) = last_parts(&last).ok_or("no server to reconnect to: join one first")?;
+            (addr, pin, false)
+        }
+    };
+    connect_listed(m, &addr, pin.as_deref(), share).map(|said| format!("reconnecting: {said}"))
+}
+
+/// The address and pin `joined_note` kept, if any.
+fn last_parts(note: &str) -> Option<(String, Option<String>)> {
+    let mut parts = note.split_whitespace();
+    let addr = parts.next()?.to_owned();
+    Some((addr, parts.next().map(str::to_owned)))
+}
+
+#[test]
+fn reconnect_reads_back_what_a_join_kept() {
+    let accepted = Event::Connected { id: 1, players: 0 };
+    let kept = joined_note(&accepted, Some("192.0.2.1:30120"), Some("ab12")).unwrap();
+    assert_eq!(last_parts(&kept), Some(("192.0.2.1:30120".into(), Some("ab12".into()))));
+    let kept = joined_note(&accepted, Some("192.0.2.1:30120"), None).unwrap();
+    assert_eq!(last_parts(&kept), Some(("192.0.2.1:30120".into(), None)));
+    assert_eq!(last_parts(""), None);
+    assert_eq!(last_parts("  \n"), None);
 }
 
 /// A new client to `addr`, kept as the one in use.
@@ -1013,9 +1050,11 @@ fn vehicle_sample(m: &Mod, v: larp_mod_api::Guid, time: u32) -> Option<PlayerSta
     Some(s)
 }
 
-fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
+fn loopback(m: &Mod, view: Arc<larp_net::View>) -> Arc<larp_net::View> {
     let mut guard = LOOP.lock().unwrap();
     let Some(l) = guard.as_mut().filter(|l| l.on) else { return view };
+    // The test player is added to this tick's own copy, not the frame's.
+    let mut view = Arc::unwrap_or_clone(view);
     let now = Instant::now();
     let due = l.last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
     let bypass = !due && !l.auto && crate::takeoff::probe_local_takeoff_bypass(m, l.last_sent.as_ref(), combat::dead());
@@ -1090,7 +1129,7 @@ fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
             }
         }
     }
-    view
+    Arc::new(view)
 }
 
 /// How often the shared objects that came and went are said in the log.
@@ -1202,7 +1241,7 @@ pub fn tick(m: &Mod) {
             crate::stream_mount::tick(m,d,n.server.as_deref().unwrap_or("this server"));
         }
         let events = client.events();
-        let view_now = client.view();
+        let view_now = frame_view(client);
         let empty_world = empty_world(&view_now);
         if empty_world && crate::story::must_switch(m, false)
         {
@@ -1307,6 +1346,16 @@ pub fn tick(m: &Mod) {
                 crate::npcs::set_traffic(on);
                 m.log(&format!("npcs: traffic sharing {}", if on { "on" } else { "off" }));
             }
+            // The traffic-cleanup resource: drivers of ours stuck where no
+            // player is. Only our own, a few at a time (npcs::clear_stuck).
+            if let Event::Script { name, args } = &e
+                && name == "sixm:traffic_clear"
+            {
+                let ids: Vec<u32> = args.first().and_then(|v| v.as_array()).into_iter().flatten()
+                    .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).take(32).collect();
+                let gone = crate::npcs::clear_stuck(m, client, &ids);
+                m.log(&format!("npcs: traffic cleanup asked for {} stuck, {gone} taken away", ids.len()));
+            }
             // The server says whether the player is on a radio channel: only then does the Radio key do anything.
             if let Event::Script { name, args } = &e
                 && name == "sixm:voice:radio"
@@ -1366,7 +1415,7 @@ pub fn tick(m: &Mod) {
             }
             match &e {
                 Event::Refused(reason) => {
-                    // A server that lets in only its own build: SixM changes
+                    // A server that lets in only its own build: FasterMP changes
                     // to it and says so itself.
                     let server = n.server.as_ref().map(|addr| match &n.pin {
                         Some(pin) => format!("{addr} {pin}"),
@@ -1377,7 +1426,7 @@ pub fn tick(m: &Mod) {
                     } else {
                         let hint = refusal_text(reason);
                         crate::menu::refused(hint);
-                        crate::ui::notify(&m, &format!("SixM: refused: {hint}"), 5000);
+                        crate::ui::notify(&m, &format!("FasterMP: refused: {hint}"), 5000);
                     }
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Warn);
                 }
@@ -1461,13 +1510,13 @@ pub fn tick(m: &Mod) {
             let text = give_up_text(&addr);
             console::line_from(m, "net", &text, larp_mod_api::Tone::Warn);
             m.log(&format!("net: stopped trying {addr}: never got in after {GIVE_UP_AFTER} tries"));
-            crate::ui::notify(&m, &format!("SixM: {addr} didn't answer. Pick a server in the list (F8)."), 8000);
+            crate::ui::notify(&m, &format!("FasterMP: {addr} didn't answer. Pick a server in the list (F8)."), 8000);
         } else if hopeless || n.server.is_none() {
             n.progress.cancel();
             n.server = None;
-            crate::ui::notify(&m, &format!("SixM: {}", drop_text(&why)), 5000);
+            crate::ui::notify(&m, &format!("FasterMP: {}", drop_text(&why)), 5000);
         } else {
-            crate::ui::notify(&m, &format!("SixM: {} Check players in the console before rejoining.", drop_text(&why)), 5000);
+            crate::ui::notify(&m, &format!("FasterMP: {} Check players in the console before rejoining.", drop_text(&why)), 5000);
             let now = Instant::now();
             n.progress = JoinProgress::Backoff(now, 0);
             n.retry = Some((now + wait, wait));
@@ -1608,7 +1657,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/tp", || crate::tp::underway(m, client));
         return;
     }
-    let view = loopback(m, client.view());
+    let view = loopback(m, frame_view(client));
     // Before any puppet is taken away for being far off: our driver's is not.
     crate::tp::watch(m, &view);
     if crate::tp::busy() {
@@ -1747,11 +1796,58 @@ pub(crate) fn tick_resources(m: &Mod) {
         .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
         .is_some_and(|address| address.ip().is_loopback());
     let client = network.client.as_ref();
-    resources::tick(m, client, client.map(Client::view), loopback);
+    resources::tick(m, client, client.map(frame_view), loopback);
 }
 
-pub fn view() -> Option<larp_net::View> {
-    net().client.as_ref().map(Client::view)
+/// The shared world as this frame read it (see [`frame_view`]).
+pub fn view() -> Option<Arc<larp_net::View>> {
+    net().client.as_ref().map(frame_view)
+}
+
+/// SixM's frames, counted at the top of each tick ([`begin_frame`]).
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// The one copy of the shared world this frame reads.
+static FRAME_VIEW: Mutex<Once<larp_net::View>> = Mutex::new(Once {
+    at: (0, 0),
+    value: None,
+});
+/// How long a copy serves when no frame comes (a loading screen, a console
+/// command between frames).
+const FRAME_VIEW_KEPT: Duration = Duration::from_millis(100);
+
+/// A new frame: the next reader of the shared world takes a new copy.
+pub fn begin_frame() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The shared world, copied once a frame for every reader. A copy is the
+/// whole world (players, cars, objects and their recent states): at 1.3 to
+/// 1.5 ms each, four a frame were about 40% of SixM's tick online. Only the
+/// network thread changes the view (the game side only drains voice, which
+/// is never read from a copy), so readers later in the frame lose nothing.
+/// A new connection takes a new copy too.
+fn frame_view(client: &Client) -> Arc<larp_net::View> {
+    let at = (FRAMES.load(Ordering::Relaxed), CONNECTION.load(Ordering::Relaxed));
+    FRAME_VIEW.lock().unwrap_or_else(|e| e.into_inner()).get(at, Instant::now(), FRAME_VIEW_KEPT, || client.view())
+}
+
+/// A value made once for each key (here a frame and a connection), shared
+/// after, for at most `kept`.
+struct Once<T> {
+    at: (u64, u32),
+    value: Option<(Arc<T>, Instant)>,
+}
+impl<T> Once<T> {
+    fn get(&mut self, at: (u64, u32), now: Instant, kept: Duration, make: impl FnOnce() -> T) -> Arc<T> {
+        match &self.value {
+            Some((value, made)) if self.at == at && now.saturating_duration_since(*made) < kept => Arc::clone(value),
+            _ => {
+                let value = Arc::new(make());
+                (self.at, self.value) = (at, Some((Arc::clone(&value), now)));
+                value
+            }
+        }
+    }
 }
 
 pub fn players() -> String {
@@ -1990,6 +2086,33 @@ pub fn report_now(m: &Mod) -> Result<String, String> {
 #[test]
 fn server_and_mod_ship_the_same_build() {
     assert_eq!(larp_net::BUILD, crate::update::BUILD);
+}
+
+#[cfg(test)]
+mod frame_view_tests {
+    use super::Once;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_world_is_copied_once_a_frame() {
+        let mut once = Once { at: (0, 0), value: None };
+        let (t, kept) = (Instant::now(), Duration::from_millis(100));
+        let mut copies = 0;
+        let mut copy = || {
+            copies += 1;
+            copies
+        };
+        // Four readers in one frame share the first copy.
+        for _ in 0..4 {
+            assert_eq!(*once.get((1, 1), t, kept, &mut copy), 1);
+        }
+        // The next frame, or a new connection, copies again.
+        assert_eq!(*once.get((2, 1), t, kept, &mut copy), 2);
+        assert_eq!(*once.get((2, 2), t, kept, &mut copy), 3);
+        // With no new frame, a copy grows no older than `kept`.
+        assert_eq!(*once.get((2, 2), t + Duration::from_millis(99), kept, &mut copy), 3);
+        assert_eq!(*once.get((2, 2), t + kept, kept, &mut copy), 4);
+    }
 }
 
 #[cfg(test)]

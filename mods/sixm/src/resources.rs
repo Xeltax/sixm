@@ -222,7 +222,7 @@ struct Shared {
     /// What to send once the calls are done (the network's lock is not to be
     /// taken inside them).
     out: Vec<Out>,
-    view: Option<View>,
+    view: Option<std::sync::Arc<View>>,
     me: Option<(u32, String)>,
     /// The saved name's change count `me` was read at ([`crate::net::name_changes`]).
     me_name: u32,
@@ -1680,6 +1680,8 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::ped_hide::release(name);
     crate::car_tune::release(name);
     crate::map_objects::release(name);
+    #[cfg(windows)]
+    crate::own_models::release(Some(name));
 }
 
 /// Whether `players.me()`'s copy of the saved name must be read again: a
@@ -1992,7 +1994,7 @@ fn register_stamina(vm: &Vm) -> Result<(), String> {
 
 /// Once a tick, after the network's: takes the queued events, the keys and
 /// the typed text, runs the scripts, sends what they asked to.
-pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: bool) {
+pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>, local_server: bool) {
     // Clothes a script put on go on, or back, with or without a connection.
     crate::outfit::script_tick(m, client.is_some());
     with_rt(|rt| {
@@ -2007,7 +2009,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
                 s.me = id.map(|id| (id, crate::net::name(m)));
                 s.me_name = changes;
             }
-            crate::script_map::refresh(client.and(view.as_ref()).filter(|v| v.id.is_some()));
+            crate::script_map::refresh(client.and(view.as_deref()).filter(|v| v.id.is_some()));
             s.view = view;
             s.local_server = local_server;
         }
@@ -2036,6 +2038,8 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
             // The map tick runs only while connected: the map's objects and hides go now.
             crate::map_objects::clear(m);
         crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
         }
         if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
@@ -2146,7 +2150,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         drop(shared);
         rt.god.also(asked.invincible);
         rt.god.tick(m);
-        crate::car_tune::tick(m, rt.shared.borrow().view.as_ref(), std::time::Instant::now());
+        crate::car_tune::tick(m, rt.shared.borrow().view.as_deref(), std::time::Instant::now());
         crate::map_objects::tick(m, std::time::Instant::now());
         rt.ped_flags.tick(m, &asked);
         // The keys changed hands: the left shows the panel of the one on top.
@@ -2154,7 +2158,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         {
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
-            crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_ref()));
+            crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
             let mine = crate::race::merged(&s.map_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
@@ -2240,9 +2244,9 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
                 }
             }
             if let Some((at, now)) = s.race_respawn.take() { rt.race_car.respawn(at, now); }
-            rt.race_car.tick(m, s.view.as_ref());
+            rt.race_car.tick(m, s.view.as_deref());
             let sh = &mut *s;
-            crate::seat::tick(m, &mut sh.seat, sh.view.as_ref(), sh.race_seated);
+            crate::seat::tick(m, &mut sh.seat, sh.view.as_deref(), sh.race_seated);
             s.race_resets = rt.race_car.resets();
             for (owner, kind, title, line, seconds) in std::mem::take(&mut s.game_notices) {
                 if let Some(old) = rt.notice_ids.remove(&(owner.clone(), kind.name)) {
@@ -2329,6 +2333,8 @@ pub fn stop_all(m: &Mod) {
         crate::car_tune::clear(m);
         crate::map_objects::clear(m);
         crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
         crate::list_menu::close(m);
         if let Some((h, _)) = rt.race_prompt.take() {
             crate::game_prompt::delete(m, h);
@@ -2355,7 +2361,7 @@ pub fn stop_all(m: &Mod) {
     });
 }
 
-/// Sixm unloading: every resource stopped, and nothing left for a next tick.
+/// FasterMP unloading: every resource stopped, and nothing left for a next tick.
 pub fn unload(m: &Mod) {
     stop_all(m);
     with_rt(|rt| {
@@ -2598,6 +2604,8 @@ impl Runtime {
                 self.wanted.clear();
                 crate::map_objects::clear(m);
         crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
             }
             // A welcome names every resource that runs; it comes before the
             // client's Connected, so that one changes nothing here.
@@ -2714,6 +2722,8 @@ impl Runtime {
     fn stop(&mut self, m: &Mod, name: &str) {
         // Its map objects and hides go at the next looks, even for a resource with only map files.
         crate::map_objects::release(name);
+        #[cfg(windows)]
+        crate::own_models::release(Some(name));
         if name == "moderation" { self.check_intent(None); }
         let Some(r) = self.running.remove(name) else { return };
         // Not called from here on, not even by its own `resource_stopping`.
@@ -2829,7 +2839,7 @@ impl Runtime {
             vm.join(&self.calls);
             self.api(m, &vm, &b)?;
             if name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER) {
-                return Err("Reserved SixM system UI resource name".into());
+                return Err("Reserved FasterMP system UI resource name".into());
             }
             if let Some((page, assets)) = sixm_script::nui::unpack(&b.files, &b.scripts)? {
                 crate::nui::configure_from(&m.data_dir());
@@ -2924,7 +2934,16 @@ impl Runtime {
                     say(m, &format!("[{name}] {e}"), Tone::Warn);
                 }
                 say(m, &format!("resource {name} running ({} scripts)", b.scripts.len()), Tone::Dim);
-                crate::map_objects::load(m, &name, &b.files);
+                // Maps and models: only the files the server's content list names.
+                let (maps, models) = sixm_script::content::declared(&b.files).unwrap_or_else(|e| {
+                    say(m, &format!("[{name}] maps and models not used: {e}"), Tone::Warn);
+                    Default::default()
+                });
+                crate::map_objects::load(m, &name, maps);
+                #[cfg(windows)]
+                crate::own_models::serve(m, &name, &models);
+                #[cfg(not(windows))]
+                let _ = models;
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
@@ -3185,7 +3204,7 @@ impl Runtime {
             crate::ipl_test::bind(
                 vm,
                 m,
-                move || shared.borrow().view.as_ref().is_some_and(crate::net::empty_world)
+                move || shared.borrow().view.as_deref().is_some_and(crate::net::empty_world)
                     && crate::story::free(&game),
                 move || connection.borrow().local_server,
             )?;
@@ -3978,7 +3997,7 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         move |_: &mlua::Lua, ()| {
             let sh = shared.borrow();
             Ok(
-                match crate::damage::tools::act(&m, sh.view.as_ref(), action) {
+                match crate::damage::tools::act(&m, sh.view.as_deref(), action) {
                     Ok(()) => (true, None),
                     Err(why) => (false, Some(why)),
                 },
@@ -3994,7 +4013,7 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         let (shared, m, owner) = (shared.clone(), m.clone(), vm.name().to_owned());
         vm.function("car", "unlock_keys", move |_, ()| {
             let sh = shared.borrow();
-            Ok(match crate::car_keys::unlock_keys(&m, sh.view.as_ref(), &owner) {
+            Ok(match crate::car_keys::unlock_keys(&m, sh.view.as_deref(), &owner) {
                 Ok(()) => (true, None),
                 Err(why) => (false, Some(why)),
             })
@@ -4004,7 +4023,7 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         let (shared, m) = (shared.clone(), m.clone());
         vm.function("car", "lock_keys", move |_, ()| {
             let sh = shared.borrow();
-            Ok(match crate::car_keys::lock_keys(&m, sh.view.as_ref()) {
+            Ok(match crate::car_keys::lock_keys(&m, sh.view.as_deref()) {
                 Ok(()) => (true, None),
                 Err(why) => (false, Some(why)),
             })
@@ -4040,7 +4059,7 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         vm.function("car", "fit", move |lua, (looks, remove): (mlua::Table, Option<mlua::Table>)| {
             let answer = fit_args(&looks, remove.as_ref()).and_then(|(kit, add, remove)| {
                 let sh = shared.borrow();
-                crate::damage::tools::fit(&m, sh.view.as_ref(), kit, &add, &remove)
+                crate::damage::tools::fit(&m, sh.view.as_deref(), kit, &add, &remove)
             });
             fit_answer(lua, answer)
         })?;
@@ -4098,7 +4117,7 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
         let (obj, door, open) =
             crate::car_doors::parse_door(&a, &b, &c).map_err(mlua::Error::runtime)?;
         let (view, now) = (sh.borrow(), std::time::Instant::now());
-        let done = crate::car_doors::set(&mm, view.view.as_ref(), obj, door, open, now);
+        let done = crate::car_doors::set(&mm, view.view.as_deref(), obj, door, open, now);
         Ok(match done {
             Ok(()) => (true, None),
             Err(why) => (false, Some(why.why())),
@@ -4108,7 +4127,7 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
     vm.function("car", "doors", move |lua, obj: Value| {
         let obj = crate::car_doors::obj_id(&obj).map_err(mlua::Error::runtime)?;
         let view = sh.borrow();
-        let Some(open) = crate::car_doors::read(&mm, view.view.as_ref(), obj) else {
+        let Some(open) = crate::car_doors::read(&mm, view.view.as_deref(), obj) else {
             return Ok(None);
         };
         let t = lua.create_table()?;
@@ -4131,7 +4150,7 @@ fn car_tune_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
     vm.function("car", "tune", move |_, v: Value| {
         let tune = crate::car_tune::parse(&v).map_err(mlua::Error::runtime)?;
         crate::car_tune::set(&owner, tune);
-        Ok((true, crate::car_tune::refusal(&m, shared.borrow().view.as_ref(), tune)))
+        Ok((true, crate::car_tune::refusal(&m, shared.borrow().view.as_deref(), tune)))
     })?;
     vm.function("car", "tuned", |lua, ()| {
         let t = crate::car_tune::wanted();
@@ -5829,7 +5848,7 @@ mod input_tests {
         rt.placed_peds.clear(&m);
         assert_eq!(rt.placed_peds.counts("people-stop-bus"), (0, 1));
         assert!(rt.shared.borrow().placed_peds.is_empty());
-        // Sixm unloading: nothing is left for a next turn.
+        // FasterMP unloading: nothing is left for a next turn.
         rt.placed_peds.unload(&m);
         assert_eq!(rt.placed_peds.counts("people-stop-taxi"), (0, 0));
     }

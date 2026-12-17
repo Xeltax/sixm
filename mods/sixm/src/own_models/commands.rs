@@ -7,13 +7,14 @@ pub enum Command<'a> {
     Enable(bool),
     Find(&'a str),
     Watch(Seconds),
+    Server(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seconds(pub(super) u16);
 
 pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
-    const USAGE: &str = "models [status | on | off | find <model> | watch <1..300>]";
+    const USAGE: &str = "models [status | on | off | server on|off | find <model> | watch <1..300>]";
     if line.len() > 128 || line.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
         return Err(USAGE);
     }
@@ -25,6 +26,8 @@ pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
         (None | Some("status"), None, None) => Ok(Command::Status),
         (Some("on"), None, None) => Ok(Command::Enable(true)),
         (Some("off"), None, None) => Ok(Command::Enable(false)),
+        (Some("server"), Some("on"), None) => Ok(Command::Server(true)),
+        (Some("server"), Some("off"), None) => Ok(Command::Server(false)),
         // Catalogue key only. Never derive a filesystem name from it.
         (Some("find"), Some(name), None)
             if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>

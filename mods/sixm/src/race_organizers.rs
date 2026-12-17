@@ -750,7 +750,7 @@ impl Organizers {
         self.orphans(m);
     }
 
-    /// Sixm unloading: no tick comes after this, so those still waiting out
+    /// FasterMP unloading: no tick comes after this, so those still waiting out
     /// `SETTLE` are decided now. Copies of other players go with sixm too.
     pub(crate) fn unload(&mut self, m: &Mod) {
         self.clear(m);
@@ -831,7 +831,7 @@ enum Turn {
 /// One placed person's clothes. Nothing comes off before every item asked
 /// for is known to fit its model, and the key of its own look is read first:
 /// a look that can't be put on after that makes the person again in its own
-/// look, which SixM can always do for a person it made. Nothing about the
+/// look, which FasterMP can always do for a person it made. Nothing about the
 /// person's own pieces is asked of the game.
 #[derive(Default)]
 struct Dressing {
@@ -1181,7 +1181,7 @@ impl Placed {
         crate::outfit::set_placed(HashSet::new());
     }
 
-    /// Sixm unloading: no turn comes after this.
+    /// FasterMP unloading: no turn comes after this.
     pub(crate) fn unload(&mut self, m: &Mod) {
         for set in self.by_owner.values_mut() {
             set.unload(m);

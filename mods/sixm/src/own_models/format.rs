@@ -1,4 +1,4 @@
-//! SixM original art, v1. No engine structs, native pointers, or stock payloads.
+//! FasterMP original art, v1. No engine structs, native pointers, or stock payloads.
 //! All numbers are little endian. Model = S6MO, version u16, part count u16,
 //! then records: LOD u8, part u16, vertex and index fingerprints (32-byte
 //! SHA-256 then u32 byte length), corner and triangle counts u32, then

@@ -35,6 +35,7 @@ without a file asks for visibility and name, then writes the setup.
 | `empty_world` | boolean | false | Free Roam for a custom gamemode. Skips installing default resources and hides built-in map icons for clients that support it. `[empty_world_parts]` turns single parts off. See [Empty world](#empty-world-for-custom-gamemodes). | `true` |
 | `empty_world_parts` | table | every part on | With `empty_world`: each part (`hide_cash`, `hide_map_icons`, `hide_map_tabs`, `hide_story_feeds`, `block_weapon_wheel`, `block_phone`, `block_shops`, `unlimited_stamina`, `disable_focus`, `unlock_doors`) is on unless set to `false`. See [Turning parts off](#turning-parts-off). | `{ block_weapon_wheel = false }` |
 | `nameplates` | boolean | true | true/false: other players' names, with their health and armour bars, over their heads (`--no-nameplates`). With `false` no game that knows the setting draws them, admins' too; an older game still shows them. Tags in chat lines and a resource's own labels stay. A player's own setting in Settings still hides them where the server shows them. Cosmetic only, not a privacy setting: names still reach every game (player list, chat), and positions too. | `false` |
+| `cops` | boolean | true | true/false: the game's own police cars and officers on the streets in free roam (`--no-cops`). With `false` every game that knows the setting stops the game making them, and takes away the game's police near it, with any car only they sit in (the `COP` group, the game's scripts' police and any a resource places included; players are never touched, and people shared from another player's game are left to that game). An older game keeps them. For servers whose police are players. Wanted levels are separate (`wanted`). | `false` |
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `compact_voice` | boolean | true | true/false: send games that decode Opus and agree to it only the Opus part of each voice frame, about a quarter of the voice bytes (`--no-compact-voice` turns it off). With `false`, or with games and servers from before it, wideband games get each frame whole (8 kHz and Opus), as before. Games without Opus get the 8 kHz part either way. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
@@ -63,7 +64,7 @@ and an explicitly configured optional resource still works.
 The `ambient`, `traffic`, `people` and `wanted` settings work as usual.
 
 Clients that support this mode must join in Free Roam. Free Roam ends the
-story's scripts after startup. On the supported title build SixM also hides
+story's scripts after startup. On the supported title build FasterMP also hides
 the game's map icon records and their blips while connected. This mode also
 blocks the stock shop interaction script. The map keeps
 its Map tab and hides Jason & Lucia, Brief and Progress. BuckMe and cash are
@@ -131,7 +132,7 @@ UTF-16 units.
 | `list.site` | string | built-in public list | List site URL for a listed start; blank uses the built-in list. | `"https://example.com"` |
 | `list.name` | string | `"a sixm server"` | Nonempty listing title, cut to 48. | `"example.com"` |
 | `list.description` | string | `""` | Optional text, cut to 300. | `"Free roam"` |
-| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials. Nothing draws it yet: see [Server icon](#server-icon). Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
+| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials in the F8 browser. Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
 | `list.tags` | string array | `[]` | Commas split tags too. The list lowercases and keeps up to eight nonempty tags of up to 20 each. Allow room for automatic mode and first-join tags. | `["casual", "au"]` |
 | `list.public` | string | unset; list uses heartbeat source | External host with optional port. Host: 1–253 ASCII letters, digits, dots, hyphens or colons. Listed port 1–65535; omitted or 0 uses listening port. Blank means unset. | `"example.com:30120"` |
 | `list.story` | boolean | false | true/false: separate listings and counts for free roam and story (zone 1). This changes the listing, not the chat resource's zone logic. | `true` |
@@ -141,10 +142,11 @@ UTF-16 units.
 `list.icon` gives the server a picture, to show on the list and in the F8
 browser in place of the tile with its initials.
 
-**Not shown yet.** For now the server sends the icon and the list keeps and
-serves it (`/api/icon`), but neither the list site nor the F8 browser draws
-it: players still see the initials. Setting it now does no harm, and the
-icon appears once they do.
+**Where it shows.** The F8 browser draws it on the server's tile, in the
+list, Popular and Recently played. It shows the initials first and swaps the
+icon in once the game has fetched it from the list (once a session, in the
+background). The list site doesn't draw it yet: there the server keeps its
+initials.
 
 **Make it 128×128 pixels.** The F8 browser's server tiles are at most 44 pixels
 wide, in a square with rounded corners (32 pixels in the list rows). 128
@@ -172,7 +174,8 @@ The server sends only the icon's hash with its heartbeat. When the list hasn't g
 picture yet, it asks, and the server sends it once (`icon: sent to the list`
 in the log). Change the file and restart to change the icon. Maintainers can
 hide an icon on the public list, in which case the server shows its initials
-again. Older lists and games show the initials and ignore the setting.
+again. Older lists and games show the initials and ignore the setting, and so
+does the Classic F8 browser.
 
 `--list` alone overrides file visibility with everyone. An explicit `--who`
 other than everyone turns listing off. A file setting for `list.site` isn't
@@ -269,7 +272,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 | --- | --- | --- | --- | --- |
 | `console.cars` | string | `"all"` | `car`, `share`, `directcars`, `drop`. The server refuses `share` and `drop` itself. | `"admin"` |
 | `console.people` | string | `"all"` | `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`. | `"admin"` |
-| `console.moves` | string | `"all"` | SixM's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
+| `console.moves` | string | `"all"` | FasterMP's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
 | `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
 | `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
 
@@ -279,7 +282,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 `"Welcome, {name}! Join our Discord."`. Only the new player reads it, in the
 chat, each time they join. `{name}` becomes their name. It needs the stock chat.
 
-To block more names than SixM already does, make a file `names.txt` beside the
+To block more names than FasterMP already does, make a file `names.txt` beside the
 settings file with one word per line (letters and digits, what follows a `#` is
 ignored), then set `name_filter = true`. A name with one of these words is
 refused, and the player can choose another.
