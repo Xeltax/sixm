@@ -1781,6 +1781,8 @@ struct Runtime {
     race_organizers: crate::race_organizers::Organizers,
     /// The people the other resources placed, a set for each.
     placed_peds: crate::race_organizers::Placed,
+    /// Whether the looks the FasterMP before this one left were taken over.
+    looks_adopted: bool,
     /// The game prompt shown for the race resource (handle, words), and how
     /// the focused organizer was last seen.
     race_prompt: Option<(i32, (String, u32))>,
@@ -2162,6 +2164,9 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
             let mine = crate::race::merged(&s.map_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
+            if !std::mem::replace(&mut rt.looks_adopted, true) {
+                rt.race_organizers.expect(crate::tailor::adopt(m));
+            }
             rt.race_organizers.see(rt.placed_peds.others());
             let placed = || s.placed_peds.values().flatten().chain(&s.race_organizers);
             crate::tailor::tick(m, |key| placed().any(|w| w.look == Some(key)));
@@ -2365,9 +2370,9 @@ pub fn stop_all(m: &Mod) {
 pub fn unload(m: &Mod) {
     stop_all(m);
     with_rt(|rt| {
-        rt.race_organizers.unload(m);
-        rt.placed_peds.unload(m);
-        crate::tailor::unload(m);
+        let mut pending = rt.race_organizers.unload(m);
+        pending.extend(rt.placed_peds.unload(m));
+        crate::tailor::unload(m, pending);
         crate::ped_hide::unload(m);
     });
 }
@@ -5851,6 +5856,38 @@ mod input_tests {
         // FasterMP unloading: nothing is left for a next turn.
         rt.placed_peds.unload(&m);
         assert_eq!(rt.placed_peds.counts("people-stop-taxi"), (0, 0));
+    }
+
+    #[test]
+    fn someone_made_to_measure_still_on_the_way_is_handed_on_at_unload() {
+        use crate::race_organizers::{Organizers, Pending, Placed, Want};
+        use std::collections::{BTreeMap, HashSet};
+        let m = larp_mod_api::Mod::new(&bare_host::API, "hand-on-test").unwrap();
+        let want = |x| Want { at: [x, 0.0, 0.0], heading: 0.0, model: 5, preset: None, dressed: false, look: Some(1) };
+        let there = HashSet::from([larp_mod_api::Guid { low: 31, high: 1 }]);
+        let mut placed = Placed::default();
+        placed.ask_made("shop", want(1.0), there.clone(), 9);
+        // One here, and one the resource gave up on before it came.
+        placed.stand("shop", want(2.0), larp_mod_api::Guid { low: 32, high: 1 });
+        placed.ask_made("closed", want(3.0), there.clone(), 10);
+        placed.clear_owner(&m, "closed");
+        let pending = placed.unload(&m);
+        assert_eq!(
+            pending,
+            [
+                Pending { request: 10, model: 5, at: [3.0, 0.0, 0.0], before: there.clone() },
+                Pending { request: 9, model: 5, at: [1.0, 0.0, 0.0], before: there },
+            ]
+        );
+        // The next one looks out for them, and asks for nobody meanwhile.
+        let mut race = Organizers::default();
+        race.expect(pending);
+        assert!(race.asking());
+        race.tick(&m, false, &[], None);
+        assert!(race.asking(), "kept while they may still come");
+        let mut next = Placed::default();
+        next.tick(&m, &race, &BTreeMap::from([("shop".to_owned(), vec![want(1.0)])]), &BTreeMap::new(), |_| true);
+        assert!(next.told_of("shop").unwrap().1);
     }
 
     #[test]

@@ -265,6 +265,18 @@ enum Orphan {
     Found { ped: Guid, found: Instant, touched: bool, waits: Option<Instant>, hidden: bool },
 }
 
+/// A person in a look made to measure who was asked of the game and hadn't
+/// come when FasterMP unloaded: what the next one needs to find them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pending {
+    /// The number of the request with `tailor`.
+    pub request: u64,
+    pub model: u64,
+    pub at: [f32; 3],
+    /// The people who were there before.
+    pub before: HashSet<Guid>,
+}
+
 impl Orphan {
     fn waiting(self) -> Orphan {
         match self {
@@ -752,10 +764,20 @@ impl Organizers {
 
     /// FasterMP unloading: no tick comes after this, so those still waiting out
     /// `SETTLE` are decided now. Copies of other players go with sixm too.
-    pub(crate) fn unload(&mut self, m: &Mod) {
+    /// Returns those still on the way in a look made to measure: they come
+    /// after this, and are the next FasterMP's to [`expect`](Self::expect).
+    pub(crate) fn unload(&mut self, m: &Mod) -> Vec<Pending> {
         self.clear(m);
+        let mut pending = Vec::new();
         for o in std::mem::take(&mut self.orphans) {
-            let Orphan::Found { ped, touched, .. } = o else { continue };
+            let (ped, touched) = match o {
+                Orphan::Found { ped, touched, .. } => (ped, touched),
+                Orphan::Asked { want, before, request: Some(request), .. } => {
+                    pending.push(Pending { request, model: want.model, at: want.at, before });
+                    continue;
+                }
+                Orphan::Asked { .. } => continue,
+            };
             match verdict(claimed(ped), SETTLE) {
                 Verdict::LetGo if touched => let_go(m, ped),
                 Verdict::Delete if world::existence(m, ped) == Some(true) => {
@@ -764,6 +786,18 @@ impl Organizers {
                 _ => {}
             }
         }
+        pending
+    }
+
+    /// People the FasterMP before this one asked the game for: looked out for,
+    /// and removed as they come.
+    pub(crate) fn expect(&mut self, pending: Vec<Pending>) {
+        self.orphans.extend(pending.into_iter().map(|p| Orphan::Asked {
+            want: Want { at: p.at, heading: 0.0, model: p.model, preset: None, dressed: false, look: None },
+            before: p.before,
+            since: Instant::now(),
+            request: Some(p.request),
+        }));
     }
 
     pub(crate) fn report(&self) -> String {
@@ -1182,12 +1216,11 @@ impl Placed {
     }
 
     /// FasterMP unloading: no turn comes after this.
-    pub(crate) fn unload(&mut self, m: &Mod) {
-        for set in self.by_owner.values_mut() {
-            set.unload(m);
-        }
+    pub(crate) fn unload(&mut self, m: &Mod) -> Vec<Pending> {
+        let pending = self.by_owner.values_mut().flat_map(|set| set.unload(m)).collect();
         self.by_owner.clear();
         self.undress();
+        pending
     }
 
     pub(crate) fn report(&self) -> String {
@@ -1437,6 +1470,13 @@ impl Organizers {
 impl Placed {
     pub(crate) fn stand(&mut self, owner: &str, want: Want, ped: Guid) {
         self.by_owner.entry(owner.to_owned()).or_default().stand(want, ped);
+    }
+
+    /// A person of `owner`'s in a look made to measure, asked of the game.
+    pub(crate) fn ask_made(&mut self, owner: &str, want: Want, before: HashSet<Guid>, request: u64) {
+        let mut o = Organizer::new(want);
+        o.state = State::Asked { before, since: Instant::now(), request: Some(request) };
+        self.by_owner.entry(owner.to_owned()).or_default().list.push(o);
     }
 
     /// How many of `owner`'s people stand, and how many are on their way to

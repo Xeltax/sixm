@@ -115,6 +115,15 @@ pub(crate) enum NotMade {
 }
 
 impl Made {
+    /// What the next FasterMP needs to know it by ([`Made::from_words`]).
+    pub(crate) fn words(&self) -> [u32; 4] {
+        [self.handle, self.name[0], self.name[1], self.name[2]]
+    }
+
+    pub(crate) fn from_words([handle, a, b, c]: [u32; 4]) -> Option<Self> {
+        (handle != 0 && usable_name([a, b, c])).then_some(Made { handle, name: [a, b, c] })
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(name: [u32; 3]) -> Self {
         Made { handle: name[0], name }
