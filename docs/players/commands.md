@@ -5,7 +5,8 @@ without a slash or prefix. For example, `/players` asks the server; `players`
 shows your client's view. While you're on a server, F9 takes its commands too:
 with a slash as in the chat (`/players`), or without one when SixM has no command of that
 name. The answer comes where the server sends it, usually the chat. Off a
-server a slash changes nothing. In a runner console that routes mod commands,
+server a slash changes nothing. `tp` follows the server's rule for the console's movement tools, typed either way,
+unless a resource has a `/tp` of its own. In a runner console that routes mod commands,
 use `mod sixm players`. Square brackets below mean optional; replace words
 like `id` with a value. See [playing](playing.md) for the keys.
 

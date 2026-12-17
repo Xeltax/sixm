@@ -1135,6 +1135,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             said.push(format!("{} spawned, {pending} waiting for models", all.len()));
             Ok(said.join("\n"))
         }
+        "quit" if w.next().is_some() => Err("quit takes nothing after it".into()),
         "quit" => quit::quit(),
         other => Err(unknown(other)),
     }

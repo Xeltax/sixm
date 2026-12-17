@@ -2,30 +2,31 @@
 //! The goodbye to the server is said on that way out (`ending`), so nothing
 //! is to be done for it here.
 
-/// Asks the game's windows to close. The game goes a moment later.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The window the game's picture is in, as the interface is told of it. A
+/// runner may have others.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn window_is(window: usize) {
+    WINDOW.store(window, Ordering::Relaxed);
+}
+
+/// Asks the game's window to close. The game goes a moment later.
 #[cfg(windows)]
 pub(crate) fn quit() -> Result<String, String> {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+    let window = WINDOW.load(Ordering::Relaxed) as HWND;
+    let mut process = 0;
+    // SAFETY: plain calls; a window that is gone fails them.
+    let asked = unsafe {
+        !window.is_null()
+            && GetWindowThreadProcessId(window, &mut process) != 0
+            && process == std::process::id()
+            && PostMessageW(window, WM_CLOSE, 0, 0) != 0
     };
-    unsafe extern "system" fn each(window: HWND, asked: LPARAM) -> i32 {
-        let mut process = 0;
-        // SAFETY: the window is the one the system names, and `asked` the
-        // counter below, alive for the whole call.
-        unsafe {
-            GetWindowThreadProcessId(window, &mut process);
-            let ours = process == std::process::id() && IsWindowVisible(window) != 0 && GetWindow(window, GW_OWNER).is_null();
-            if ours && PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
-                *(asked as *mut u32) += 1;
-            }
-        }
-        1
-    }
-    let mut asked = 0u32;
-    // SAFETY: `each` only runs during this call.
-    unsafe { EnumWindows(Some(each), &raw mut asked as LPARAM) };
-    if asked == 0 { Err("the game's window wasn't found: close it yourself".into()) } else { Ok("closing the game".into()) }
+    if asked { Ok("closing the game".into()) } else { Err("the game's window wasn't found: close it yourself".into()) }
 }
 
 #[cfg(not(windows))]
