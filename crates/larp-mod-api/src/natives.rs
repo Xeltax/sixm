@@ -3386,10 +3386,12 @@ pub mod task {
     /// `void PLAY_ENTITY_SCRIPTED_ANIM(Entity entity, Any block)`
     ///
     /// Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary
-    /// joaat u32 at +8, clip joaat u32 at +12, 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28
-    /// (0xFFFFFFFF: until stopped, a one-shot then holds its last frame), flags u32 at +0x38 (0x4000 plays;
-    /// 0x400 keeps it from playing). Always the whole body: no bit of +0x38 and no field 0x10..0x7C tried
-    /// lets the ped walk meanwhile. Keep the block alive while it plays.
+    /// joaat u32 at +8, clip joaat u32 at +12, playback speed f32 at +0x14 (0: the first frame is held, as
+    /// everything before 2026-12-17 did; 2.0 is twice as fast), 1.0f at +0x18 and +0x1C, duration in ms u32
+    /// at +0x28 (0xFFFFFFFF: none), flags u32 at +0x38 (1: starts again at its end, else it ends there; 2:
+    /// holds its last frame; 0x400 keeps it from playing; 0x4000: no difference seen). Always the whole
+    /// body: no bit of +0x38 and no field 0x10..0x7C tried lets the ped walk meanwhile. Keep the block
+    /// alive while it plays.
     pub const PLAY_ENTITY_SCRIPTED_ANIM: u64 = 0xb818030e885e113a;
     /// `void REMOVE_COVER_POINT(int p0)`
     pub const REMOVE_COVER_POINT: u64 = 0xc276e8ea51d7836d;
