@@ -158,7 +158,7 @@ fn parse_within(
         }
         if out.len() < most {
             let dressed = !matches!(t.get::<Value>("items")?, Value::Nil);
-            let look = look.map(crate::tailor::order);
+            let look = look.map(|pieces| crate::tailor::order(model, pieces));
             out.push(Want { at, heading: heading.rem_euclid(360.0), model, preset, dressed, look });
         }
     }

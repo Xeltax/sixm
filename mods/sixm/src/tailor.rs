@@ -22,7 +22,8 @@ use crate::world;
 /// Pieces and their states, as a script asked for them.
 type Pieces = Vec<(u32, u32)>;
 
-/// The most looks remembered: more than people can be asked for at once.
+/// The most looks remembered beside those in use: more than people can be
+/// asked for at once.
 const MOST_ORDERS: usize = 128;
 /// How long a piece may be missing with the helper there: a catalogue comes a
 /// moment after the ped it belongs to.
@@ -96,21 +97,16 @@ fn with_shop<T>(f: impl FnOnce(&mut Shop) -> T) -> T {
     out
 }
 
-/// Remembers a look, and gives the key it is asked for by: the same pieces
-/// have the same key.
-pub(crate) fn order(pieces: Pieces) -> u64 {
+/// Remembers a look, and gives the key it is asked for by: the same pieces on
+/// the same model have the same key. What one model lacks another may have.
+/// Nothing is forgotten here but in [`tick`], which knows what is in use.
+pub(crate) fn order(model: u64, pieces: Pieces) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
-    pieces.hash(&mut hasher);
+    (model, &pieces).hash(&mut hasher);
     let key = hasher.finish();
     let mut lock = shop();
     let orders = &mut lock.get_or_insert_default().orders;
     let now = Instant::now();
-    if !orders.contains_key(&key)
-        && orders.len() >= MOST_ORDERS
-        && let Some(oldest) = orders.iter().min_by_key(|(_, o)| o.used).map(|(k, _)| *k)
-    {
-        orders.remove(&oldest);
-    }
     orders
         .entry(key)
         .or_insert(Order {
@@ -120,6 +116,17 @@ pub(crate) fn order(pieces: Pieces) -> u64 {
         })
         .used = now;
     key
+}
+
+/// Forgets the looks asked for longest ago while there are too many, but none
+/// that is `live`: someone placed in it is made from it again each time the
+/// player comes back.
+fn forget(orders: &mut BTreeMap<u64, Order>, live: impl Fn(u64) -> bool) {
+    while orders.len() > MOST_ORDERS {
+        let idle = orders.iter().filter(|(k, _)| !live(**k));
+        let Some(oldest) = idle.min_by_key(|(_, o)| o.used).map(|(k, _)| *k) else { return };
+        orders.remove(&oldest);
+    }
 }
 
 /// Why the look `key` can't be made, once that is known.
@@ -241,9 +248,11 @@ fn over(there: Option<bool>, seen: Duration) -> bool {
 }
 
 /// Finds the helper asked for, sends idle ones away and gives looks back.
-pub(crate) fn tick(m: &Mod) {
-    if shop().is_none() {
-        return;
+/// `live`: whether someone placed, here or not, has the look of this key.
+pub(crate) fn tick(m: &Mod, live: impl Fn(u64) -> bool) {
+    match shop().as_mut() {
+        Some(shop) => forget(&mut shop.orders, live),
+        None => return,
     }
     with_shop(|shop| shop.tick(m));
 }
@@ -355,10 +364,38 @@ mod tests {
 
     #[test]
     fn the_same_pieces_are_the_same_look() {
-        let a = order(vec![(1, 2), (3, 4)]);
-        assert_eq!(a, order(vec![(1, 2), (3, 4)]));
-        assert_ne!(a, order(vec![(1, 2), (3, 5)]));
+        let a = order(7, vec![(1, 2), (3, 4)]);
+        assert_eq!(a, order(7, vec![(1, 2), (3, 4)]));
+        assert_ne!(a, order(7, vec![(1, 2), (3, 5)]));
         assert_eq!(failed(a), None);
+    }
+
+    #[test]
+    fn what_one_model_lacks_says_nothing_of_another() {
+        let (one, other) = (order(8, vec![(1, 2)]), order(9, vec![(1, 2)]));
+        let lacks = Failed { why: "", unknown: vec![1] };
+        shop().as_mut().unwrap().orders.get_mut(&one).unwrap().failed = Some(lacks.clone());
+        assert_eq!(failed(one), Some(lacks));
+        assert_eq!(failed(other), None);
+    }
+
+    #[test]
+    fn a_look_in_use_is_never_forgotten() {
+        let start = Instant::now();
+        let many = MOST_ORDERS as u64 * 2;
+        let mut orders: BTreeMap<u64, Order> = (0..many)
+            .map(|i| (i, Order { pieces: vec![], used: start + Duration::from_secs(i), failed: None }))
+            .collect();
+        // The three asked for longest ago are in use.
+        forget(&mut orders, |k| k < 3);
+        assert_eq!(orders.len(), MOST_ORDERS);
+        assert!((0..3).all(|k| orders.contains_key(&k)));
+        assert!(!orders.contains_key(&3) && orders.contains_key(&(many - 1)));
+        // More in use than are remembered otherwise: all stay.
+        let mut orders: BTreeMap<u64, Order> =
+            (0..many).map(|i| (i, Order { pieces: vec![], used: start, failed: None })).collect();
+        forget(&mut orders, |_| true);
+        assert_eq!(orders.len() as u64, many);
     }
 
     #[test]

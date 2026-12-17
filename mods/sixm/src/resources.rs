@@ -2042,7 +2042,8 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
             let mine = crate::race::merged(&s.map_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.race_organizers.see(rt.placed_peds.others());
-            crate::tailor::tick(m);
+            let placed = || s.placed_peds.values().flatten().chain(&s.race_organizers);
+            crate::tailor::tick(m, |key| placed().any(|w| w.look == Some(key)));
 
             rt.markers.step(m, &s.markers);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
