@@ -763,6 +763,16 @@ pub fn leave_for_good(m: &Mod) {
     disconnect_and_clear(m);
 }
 
+/// The server's files the player is asked about now, if any (see [`streams`] to answer).
+pub fn download_prompt() -> Option<larp_net::streams::Prompt> {
+    with_client(|c| c.downloads.as_ref().and_then(|d| d.pending())).flatten()
+}
+
+/// How far the server's files the player agreed to have come, while they download.
+pub fn download_progress() -> Option<String> {
+    with_client(|c| c.downloads.as_ref().and_then(|d| d.progress())).flatten()
+}
+
 pub fn streams(choice:Option<&str>,token:Option<&str>)->Result<String,String> {
     let files=with_client(|c|c.downloads.clone()).flatten().ok_or("no download session")?;
     match choice {
@@ -792,6 +802,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 fn clear_replicas(m: &Mod) {
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
+    crate::gestures::clear(m);
     crate::tp::disconnected(m);
     puppets::forget_connection();
     puppets::purge_streamed(m);
@@ -806,6 +817,10 @@ fn clear_replicas(m: &Mod) {
     crate::ipl_probe::clear_scan();
     crate::ride::reset(m);
     crate::radio::reset();
+    // Neither Radio key stays armed past the connection that armed it: the
+    // next server has to say so again before the mic is taken for radio.
+    crate::voice::set_radio_armed(false);
+    crate::voice::set_radio2_armed(false);
 }
 
 /// `f` with the client, if there is one.
@@ -1254,6 +1269,7 @@ pub fn tick(m: &Mod) {
             return;
         }
         crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
+        crate::gestures::tick(m, client, &view_now, &events);
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);
@@ -1304,6 +1320,7 @@ pub fn tick(m: &Mod) {
                 crate::radio::reset();
                 crate::server_radio::reset();
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
                 let story = crate::story::active(m);
@@ -1356,16 +1373,18 @@ pub fn tick(m: &Mod) {
                 let gone = crate::npcs::clear_stuck(m, client, &ids);
                 m.log(&format!("npcs: traffic cleanup asked for {} stuck, {gone} taken away", ids.len()));
             }
-            // The server says whether the player is on a radio channel: only then does the Radio key do anything.
+            // The server says whether the player is on a radio channel, for each Radio key: only then
+            // does that key do anything. A server from before the second key sends one boolean.
             if let Event::Script { name, args } = &e
                 && name == "sixm:voice:radio"
             {
-                crate::voice::set_radio_armed(
-                    args.first().and_then(|v| v.as_bool()).unwrap_or(false),
-                );
+                let (first, second) = crate::voice::armed_by(args);
+                crate::voice::set_radio_armed(first);
+                crate::voice::set_radio2_armed(second);
             }
             if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::server_radio::reset();
             }
             // The server's own radio station: its name, or null when it went off the air.
@@ -1408,7 +1427,7 @@ pub fn tick(m: &Mod) {
             // counted, said every [`OBJECTS_EVERY`].
             if !matches!(
                 e,
-                Event::PingedBy(_) | Event::Pong { .. } | Event::Script { .. }
+                Event::PingedBy(_) | Event::Pong { .. } | Event::Script { .. } | Event::Gesture { .. }
             ) && !objects_seen.count(&e, view_now.id, now)
             {
                 m.log(&format!("net: {e}"));
@@ -1690,6 +1709,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/server_radio", || crate::server_radio::tick(m, client, &view));
+        crate::timed(m, "net/sounds", || crate::stream_sounds::tick(m));
         n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
@@ -1797,6 +1817,14 @@ pub(crate) fn tick_resources(m: &Mod) {
         .is_some_and(|address| address.ip().is_loopback());
     let client = network.client.as_ref();
     resources::tick(m, client, client.map(frame_view), loopback);
+}
+
+/// The server's own Discord application, if it has one.
+pub fn discord() -> Option<u64> {
+    net()
+        .client
+        .as_ref()
+        .and_then(|c| c.with_view(|v| v.discord))
 }
 
 /// The shared world as this frame read it (see [`frame_view`]).

@@ -66,6 +66,21 @@ test("a short roster's count is bounded by its names and capacity", async () => 
   }
 });
 
+test("a heartbeat payload must be a JSON object", async (t) => {
+  const before = await list();
+  for (const payload of ["null", "[]", "\"text\"", "42", "true", "false"]) {
+    await t.test(payload, async () => {
+      const r = await POST(new Request("http://list/api/heartbeat", {
+        method: "POST",
+        body: JSON.stringify({ payload, sig: "" }),
+      }));
+      assert.equal(r.status, 400);
+      assert.deepEqual(await r.json(), { error: "the payload is not an object" });
+    });
+  }
+  assert.deepEqual(await list(), before);
+});
+
 test("a heartbeat signed by another key is refused", async () => {
   const s = server();
   const other = server();
