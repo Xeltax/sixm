@@ -85,7 +85,8 @@ enum LetGo {
     /// The tailor is told nobody looks out for it: if it comes after all, the
     /// tailor knows it by its look and takes it away.
     NotFound(u64),
-    /// It came: it is deleted, and its look goes back once it is gone.
+    /// It came: the tailor takes it away until the game says it is gone, and
+    /// holds its look till then.
     Delete(Guid),
 }
 
@@ -545,7 +546,7 @@ pub fn tick(m: &Mod) {
                     && world::model_of(m, g) == Some(p.model)
             });
             if let Some(ped) = new {
-                match go_into(m, player, ped, p.model) {
+                match go_into(m, player, ped, p.model, |g| _ = world::delete(m, g, false)) {
                     None => state().pending = Some(p),
                     Some(true) => {}
                     Some(false) => crate::ui::notify(&m, "the game did not switch", 4000),
@@ -573,7 +574,7 @@ fn give_up(m: &Mod, p: Pending, why: &'static str) {
     match f.let_go() {
         LetGo::Nothing => {}
         LetGo::NotFound(request) => crate::tailor::not_found(request),
-        LetGo::Delete(ped) => _ = world::delete(m, ped, false),
+        LetGo::Delete(ped) => crate::tailor::take_away(ped),
     }
     failed(why, Vec::new());
 }
@@ -589,14 +590,12 @@ fn failed(why: &'static str, unknown: Vec<u32>) {
 fn fit(m: &Mod, player: Guid, mut p: Pending) -> Option<Pending> {
     let f = p.fitting.as_mut()?;
     if let Some(ped) = f.found {
-        return match go_into(m, player, ped, p.model) {
+        return match go_into(m, player, ped, p.model, crate::tailor::take_away) {
             None => Some(p),
             Some(true) => {
                 state().making = Some(Making::Made);
                 None
             }
-            // Deleted already, if it is still there; its look goes back once
-            // it is gone.
             Some(false) => {
                 failed("the game did not switch", Vec::new());
                 None
@@ -668,8 +667,8 @@ fn fit(m: &Mod, player: Guid, mut p: Pending) -> Option<Pending> {
 
 /// Plays `ped` instead of `player`: `None` while the melee protection is not
 /// done with the body we leave (try again next tick), else whether the game
-/// switched. A ped the game did not switch to is deleted.
-fn go_into(m: &Mod, player: Guid, ped: Guid, model: u64) -> Option<bool> {
+/// switched. A ped the game did not switch to is given to `discard`.
+fn go_into(m: &Mod, player: Guid, ped: Guid, model: u64, discard: impl FnOnce(Guid)) -> Option<bool> {
     if !crate::protection::drain(m) {
         return None;
     }
@@ -685,7 +684,7 @@ fn go_into(m: &Mod, player: Guid, ped: Guid, model: u64) -> Option<bool> {
     // Our own character's: a borrowed ped made before may hold less.
     let most = world::max_health(m, own).filter(|&h| h > 0);
     if !move_into(m, player, ped) {
-        if game::player_ped(m) == Some(player) { world::delete(m, ped, false); }
+        if game::player_ped(m) == Some(player) { discard(ped); }
         return Some(false);
     }
     // A made ped holds very little (10): ours first, or the health
