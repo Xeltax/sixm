@@ -3604,7 +3604,7 @@ fn props_in(events: &[Event]) -> (Vec<(u64, u64, String, u64)>, Vec<u64>) {
     let (mut sets, mut gone) = (Vec::new(), Vec::new());
     for e in events {
         if let Event::Script { name, args } = e
-            && name == props::EVENT
+            && name == attached::EVENT
         {
             match args.first().and_then(Json::as_str) {
                 Some("set") => sets.push((args[1].as_u64().unwrap(), args[2].as_u64().unwrap(), args[3].as_str().unwrap().to_owned(), args[4].as_u64().unwrap())),
