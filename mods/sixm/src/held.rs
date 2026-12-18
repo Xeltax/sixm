@@ -276,7 +276,11 @@ fn attach(m: &Mod, g: Guid, want: &Want, ped: Guid) -> bool {
 impl Row {
     fn go(&mut self, stage: Stage, now: Instant) { self.stage = stage; self.since = now; }
 
-    fn give_up(&mut self, why: &'static str, now: Instant) {
+    fn give_up(&mut self, m: &Mod, why: &'static str, now: Instant) {
+        // A script's prop that isn't shown is said where its author can read it.
+        if self.want.id & SCRIPT != 0 && self.want.id != u64::MAX {
+            m.log(&format!("held: props: {:016x} on bone {} not shown: {why}", self.want.prop.model, self.want.prop.bone));
+        }
         crate::stats::event(format!("ev=held_rest model={:016x} why={why}", self.want.prop.model));
         self.go(Stage::Rest(why), now);
     }
@@ -287,22 +291,22 @@ impl Row {
         let model = self.want.prop.model;
         match self.stage {
             Stage::Rest(_) => {}
-            Stage::Bad(g) => if removed(m, g, model, self.holder()) || now.duration_since(self.since) > GONE_WITHIN { self.give_up("fell", now); },
+            Stage::Bad(g) => if removed(m, g, model, self.holder()) || now.duration_since(self.since) > GONE_WITHIN { self.give_up(m, "fell", now); },
             Stage::Load => {
-                if now.duration_since(self.since) > LOADS_WITHIN { return self.give_up("load", now); }
+                if now.duration_since(self.since) > LOADS_WITHIN { return self.give_up(m, "load", now); }
                 if !self.object {
                     match object_model(m, model) {
                         None => return,
-                        Some(false) => return self.give_up("model", now),
+                        Some(false) => return self.give_up(m, "model", now),
                         Some(true) => self.object = true,
                     }
                 }
                 if !*make || !crate::world::load_model(m, model) { return; }
-                if !fits_a_hand(m, model) { return self.give_up("size", now); }
+                if !fits_a_hand(m, model) { return self.give_up(m, "size", now); }
                 let p = match self.want.on {
                     On::World(p) => p,
                     On::Body(ped) => {
-                        if crate::pose::bone_count(ped).is_none_or(|c| usize::from(self.want.prop.bone) >= c) { return self.give_up("bone", now); }
+                        if crate::pose::bone_count(ped).is_none_or(|c| usize::from(self.want.prop.bone) >= c) { return self.give_up(m, "bone", now); }
                         let Some(p) = game::coords(m, ped) else { return };
                         p
                     }
@@ -314,14 +318,14 @@ impl Row {
                 if create(m, spot, model) {
                     pending.push(spot);
                     self.go(Stage::Find(spot), now);
-                } else { self.give_up("create", now); }
+                } else { self.give_up(m, "create", now); }
             }
             Stage::Find(spot) => {
                 if let Some(g) = made_here(m, spot, model) {
                     self.put = None;
                     let stage = if self.place(m, g) { Stage::Hold(g) } else { Stage::Bad(g) };
                     self.go(stage, now);
-                } else if now.duration_since(self.since) > FOUND_WITHIN { self.give_up("find", now); }
+                } else if now.duration_since(self.since) > FOUND_WITHIN { self.give_up(m, "find", now); }
             }
             Stage::Hold(g) => {
                 if !self.place(m, g) { return self.go(Stage::Bad(g), now); }
@@ -330,7 +334,7 @@ impl Row {
                 let parent = m.call(n::GET_ENTITY_ATTACHED_TO, &Args::new().guid(g)).map(|r| r.guid());
                 if !here {
                     self.again += 1;
-                    return if self.again > 3 { self.give_up("lost", now) } else { self.go(Stage::Load, now) };
+                    return if self.again > 3 { self.give_up(m, "lost", now) } else { self.go(Stage::Load, now) };
                 }
                 let should = match self.want.on { On::Body(ped) => ped, On::World(_) => Guid::NONE };
                 match parent {
