@@ -33,10 +33,12 @@ pub const FURTHEST: f32 = 0.5;
 pub const MOST_TURN: f32 = 180.;
 
 /// Short names for the bones scripts use most, and the skeleton bone each is.
-pub const BONES: [(&str, &str); 6] = [
+pub const BONES: [(&str, &str); 8] = [
     ("right_hand", "SKEL_R_Hand"),
     ("left_hand", "SKEL_L_Hand"),
     ("head", "SKEL_Head"),
+    ("neck", "SKEL_Neck0"),
+    ("chest", "SKEL_Spine4"),
 
     ("pelvis", "SKEL_Pelvis"),
     ("right_foot", "SKEL_R_Foot"),
@@ -271,6 +273,9 @@ mod tests {
         assert_eq!(tag_of("SKEL_L_Hand"), 34606);
         assert_eq!(tag_of("SKEL_Pelvis"), 56200);
         assert_eq!(bone(Some("right_hand"), None), Ok(22798));
+        // Seen in the game at the chest and at the neck.
+        assert_eq!(bone(Some("chest"), None), Ok(14414));
+        assert_eq!(bone(Some("neck"), None), Ok(14283));
         assert_eq!(bone(Some("SKEL_L_Hand"), None), Ok(34606));
         assert_eq!(bone(None, Some(57005.)), Ok(57005));
         for bad in [

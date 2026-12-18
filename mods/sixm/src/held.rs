@@ -28,6 +28,9 @@ const LOADS_WITHIN: Duration = Duration::from_secs(10);
 const FOUND_WITHIN: Duration = Duration::from_secs(12);
 /// The longest side a thing in a hand may have (m): nobody sends a house.
 const LONGEST: f32 = 1.5;
+/// The longest side of a prop a server script hangs on someone (m): the
+/// server's owner chose it, so more than a hand's, but still no house.
+const SCRIPT_LONGEST: f32 = 4.0;
 /// Between two requests to the game.
 const APART_IN_TIME: Duration = Duration::from_millis(250);
 /// Asked to go and still there after this: said in the log and left.
@@ -214,16 +217,22 @@ fn object_model(m: &Mod, model: u64) -> Option<bool> {
 
 /// Small enough for a hand. The size is only known once the model is loaded.
 fn fits_a_hand(m: &Mod, model: u64) -> bool {
+    size(m, model).is_some_and(|(min, max)| small(min, max, LONGEST))
+}
+
+/// The model's box, as the game measures it once it is loaded.
+fn size(m: &Mod, model: u64) -> Option<(Vector3, Vector3)> {
     // Room for a vector in any of the ways the game stores one.
     let (mut min, mut max) = ([0f32; 8], [0f32; 8]);
     let args = Args::new().u64(model).ptr(min.as_mut_ptr()).ptr(max.as_mut_ptr());
     let v = |a: [f32; 8]| Vector3::new(a[0], a[1], a[2]);
-    m.call(n::GET_MODEL_DIMENSIONS, &args).is_some() && small(v(min), v(max))
+    m.call(n::GET_MODEL_DIMENSIONS, &args)?;
+    Some((v(min), v(max)))
 }
 
-fn small(min: Vector3, max: Vector3) -> bool {
+fn small(min: Vector3, max: Vector3, longest: f32) -> bool {
     let sides = [max.x - min.x, max.y - min.y, max.z - min.z];
-    sides.iter().all(|s| s.is_finite() && (0.0..=LONGEST).contains(s)) && sides.iter().any(|&s| s > 0.0)
+    sides.iter().all(|s| s.is_finite() && (0.0..=longest).contains(s)) && sides.iter().any(|&s| s > 0.0)
 }
 
 /// The object with `model` at the place of a request.
@@ -302,7 +311,13 @@ impl Row {
                     }
                 }
                 if !*make || !crate::world::load_model(m, model) { return; }
-                if !fits_a_hand(m, model) { return self.give_up(m, "size", now); }
+                if self.want.id & SCRIPT != 0 && self.want.id != u64::MAX {
+                    // A script's: said once, so its author can see what the game measured.
+                    let Some((min, max)) = size(m, model) else { return self.give_up(m, "size", now) };
+                    m.log(&format!("held: props: {model:016x} measures {:.2} x {:.2} x {:.2} m",
+                        max.x - min.x, max.y - min.y, max.z - min.z));
+                    if !small(min, max, SCRIPT_LONGEST) { return self.give_up(m, "size", now); }
+                } else if !fits_a_hand(m, model) { return self.give_up(m, "size", now); }
                 let p = match self.want.on {
                     On::World(p) => p,
                     On::Body(ped) => {
@@ -788,10 +803,12 @@ mod tests {
     #[test]
     fn only_things_for_a_hand() {
         let o = Vector3::default();
-        assert!(small(Vector3::new(-0.1, -0.1, 0.0), Vector3::new(0.1, 0.1, 0.3)));
-        assert!(!small(o, Vector3::new(0.1, 0.1, 12.0)));
-        assert!(!small(o, o));
-        assert!(!small(Vector3::new(1.0, 0.0, 0.0), o));
-        assert!(!small(o, Vector3::new(f32::NAN, 0.1, 0.1)));
+        assert!(small(Vector3::new(-0.1, -0.1, 0.0), Vector3::new(0.1, 0.1, 0.3), LONGEST));
+        assert!(!small(o, Vector3::new(0.1, 0.1, 12.0), LONGEST));
+        assert!(!small(o, Vector3::new(0.1, 0.1, 2.0), LONGEST));
+        assert!(small(o, Vector3::new(0.1, 0.1, 2.0), SCRIPT_LONGEST));
+        assert!(!small(o, o, LONGEST));
+        assert!(!small(Vector3::new(1.0, 0.0, 0.0), o, LONGEST));
+        assert!(!small(o, Vector3::new(f32::NAN, 0.1, 0.1), LONGEST));
     }
 }
