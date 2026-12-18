@@ -60,6 +60,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Players | `players`, `player`, `kick`, `notice`, `is_admin` | `me`, `players`, `player` |
 | Commands | `register_command`, admins only with `restricted = true` | `register_command` |
 | Cars | `spawn_car`, `remove_object` | |
+| Props on players | `props.attach`, `props.detach` (a tool in the hand, a box against the chest) | |
 | Places | `set_zone` (a separate copy of the world) | `teleport.to`, `ped.face`, `ped.set` (hold still, hurt-proof, walking pace) |
 | Looks | | `skin.set`, `skin.reset`, `skin.preset` |
 | Ammo | | `ammo.count`, `ammo.fill`: weapons arrive as the game gives them; the server decides when ammo comes |
@@ -72,7 +73,8 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Fights | the `impact` event; return `false` to cancel a hit | |
 
 Not there yet: setting health, changing clothes, markers on
-the map, and making people or props.
+the map, and making people or props of their own (props hung on a player
+are there: `props.attach`).
 
 ## Good to know
 

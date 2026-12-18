@@ -3597,3 +3597,103 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The props in `events`: (prop, holder, model, tag) of each `set`, and the
+/// prop of each `gone`.
+fn props_in(events: &[Event]) -> (Vec<(u64, u64, String, u64)>, Vec<u64>) {
+    let (mut sets, mut gone) = (Vec::new(), Vec::new());
+    for e in events {
+        if let Event::Script { name, args } = e
+            && name == props::EVENT
+        {
+            match args.first().and_then(Json::as_str) {
+                Some("set") => sets.push((args[1].as_u64().unwrap(), args[2].as_u64().unwrap(), args[3].as_str().unwrap().to_owned(), args[4].as_u64().unwrap())),
+                Some("gone") => gone.push(args[1].as_u64().unwrap()),
+                other => panic!("unknown props message {other:?}"),
+            }
+        }
+    }
+    (sets, gone)
+}
+
+/// `props.attach` reaches every game that takes props, a late joiner's too,
+/// never one that doesn't; `props.detach`, the holder leaving and the
+/// resource stopping take them off.
+#[test]
+fn a_prop_on_a_player_reaches_every_game_that_shows_props() {
+    let root = std::env::temp_dir().join(format!("sixm-props-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("mine");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        register_command("p", function(_, a)
+            local id = tonumber(a[2])
+            if a[1] == "on" then print("on", props.attach(id, "e50a171b5f9e0e4b", tonumber(a[3]) or a[3], {x = 0.1}, {z = 90}))
+            elseif a[1] == "off" then print("off", props.detach(id))
+            end
+        end, {restricted = true})
+        print("forged", pcall(net.emit, -1, "sixm:attach", "set", 1))
+        print("bad bone", pcall(props.attach, 1, "1", "no bone"))
+        print("bad model", pcall(props.attach, 1, "0", "head"))
+        print("too far", pcall(props.attach, 1, "1", "head", {x = 0.6}))
+        print("nobody", props.attach(999, "1", "head"))
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    // A game that shows no props (as one from before them): it never gets any.
+    let old = Client::connect_bot(&addr, "old", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    wait(&b, 10);
+    wait(&old, 10);
+    let ia = a.view().id.unwrap() as u64;
+    {
+        let said = lines.lock().unwrap().join("\n");
+        for line in ["forged false", "bad bone false", "bad model false", "too far false", "nobody nil no such player"] {
+            assert!(said.contains(line), "{line}: {said}");
+        }
+    }
+    let hand = "e50a171b5f9e0e4b".to_owned();
+    r.console(&format!("p on {ia} right_hand"));
+    r.console(&format!("p on {ia} 57005"));
+    for c in [&a, &b] {
+        assert_eq!(props_in(&wait(c, 400)).0, [(1, ia, hand.clone(), 22798), (2, ia, hand.clone(), 57005)]);
+    }
+    // A late joiner is told what is on.
+    let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+    assert_eq!(props_in(&wait(&c, 500)).0.len(), 2);
+    r.console("p off 1");
+    r.console("p off 1");
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("off true")));
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("off false")), "only once");
+    for cl in [&a, &b, &c] {
+        assert_eq!(props_in(&wait(cl, 300)).1, [1]);
+    }
+    // A restart takes off what the resource put on.
+    assert!(r.console("restart mine").contains("restarted"));
+    for cl in [&a, &b, &c] {
+        assert_eq!(props_in(&wait(cl, 300)).1, [2]);
+    }
+    r.console(&format!("p on {ia} head"));
+    for cl in [&b, &c] {
+        assert_eq!(props_in(&wait(cl, 300)).0.len(), 1);
+    }
+    // The holder leaves: the others take it off.
+    a.close();
+    for cl in [&b, &c] {
+        assert_eq!(props_in(&wait(cl, 800)).1, [3]);
+    }
+    assert_eq!(props_in(&wait(&old, 10)), (vec![], vec![]), "nothing to a game without props");
+    b.close();
+    c.close();
+    old.close();
+    drop(r);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -30,6 +30,8 @@
 //! - `player_data.set(id, key, value)`, `player_data.get(id, key)`,
 //!   `player_data.private(id, key, on)`: values on a player that every
 //!   game gets, or only the player's own for a private key ([`player_data`]);
+//! - `props.attach(id, model, bone, offset, rotation)`, `props.detach(prop)`:
+//!   an object hung on a bone of a player, seen by every game ([`props`]);
 //! - `set_zone(id, n)`: moves a player to zone `n`, a separate copy of the
 //!   world (players and cars are seen only within one); `player(id).zone`;
 //! - `set_join_zone(n, own)`: new players start in zone `n` (`n` + their
@@ -88,6 +90,7 @@ mod projection;
 mod doors;
 mod player_data;
 mod event_limits;
+mod props;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -665,6 +668,8 @@ struct Host {
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
     /// The scripts' limits on players' events (`net.limit`).
     limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// Props the scripts hang on players (`props.attach`).
+    props: std::rc::Rc<std::cell::RefCell<props::Props>>,
     /// The last number given to a running copy of a resource.
     last_owner: u64,
 }
@@ -1022,6 +1027,7 @@ impl Host {
             refusal_log: Default::default(),
             player_data: Default::default(),
             limits: Default::default(),
+            props: Default::default(),
             last_owner: 0,
         }
     }
@@ -1110,6 +1116,8 @@ impl Host {
                 self.send_player_data();
                 let snapshot = self.player_data.borrow_mut().joined(p.id, &p.key);
                 self.send(snapshot);
+                let on = self.props.borrow().joined(p.id);
+                send_props(&self.handle, on);
                 let player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
                 self.fire_all("player_joined", &[player]);
             }
@@ -1130,6 +1138,8 @@ impl Host {
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
                 self.limits.borrow_mut().left(p.id);
+                let off = self.props.borrow_mut().left(p.id);
+                send_props(&self.handle, off);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
@@ -1502,6 +1512,8 @@ impl Host {
                 r.vm.fire("resource_stopping", &[]);
                 // After its last callback, which may still set a limit.
                 self.limits.borrow_mut().stopped(r.owner);
+                let off = self.props.borrow_mut().stopped(r.owner);
+                send_props(&self.handle, off);
                 r.db.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
@@ -1616,6 +1628,8 @@ impl Host {
                     old.vm.fire("resource_stopping", &[]);
                     // After its last callback, which may still set a limit.
                     self.limits.borrow_mut().stopped(old.owner);
+                    let off = self.props.borrow_mut().stopped(old.owner);
+                    send_props(&self.handle, off);
                     old.db.stop();
                 }
                 if had_client && !r.has_client {
@@ -1643,6 +1657,8 @@ impl Host {
             Err(e) => {
                 // What its scripts set before they failed goes with them.
                 self.limits.borrow_mut().stopped(owner);
+                let off = self.props.borrow_mut().stopped(owner);
+                send_props(&self.handle, off);
                 format!("{name} not started: {e}")
             }
         }
@@ -1687,6 +1703,9 @@ impl Host {
             if name == player_data::EVENT {
                 return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use player_data.set)", player_data::EVENT)));
             }
+            if name == props::EVENT {
+                return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use props.attach)", props::EVENT)));
+            }
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
             h.emit(to, &name, to_json(lua, args)?);
             Ok(())
@@ -1723,6 +1742,7 @@ impl Host {
         })?;
         let data = self.player_data.clone();
         vm.function("player_data", "is_private", move |_, (id, key): (u32, String)| Ok(data.borrow().is_private(id, &key)))?;
+        props_api(vm, &self.handle, &self.props, owner)?;
         let limits = self.limits.clone();
         vm.function("net", "limit", move |_, (name, count, ms): (Value, Value, Value)| {
             let fail = |why: &str| mlua::Error::runtime(format!("net.limit: {why}"));
@@ -2193,6 +2213,56 @@ fn object_json(o: &larp_net::server::ObjectView) -> Json {
 
 /// A player as scripts see them. `car`, when known: the shared car they are
 /// in and whether they drive it, or false for none.
+/// Sends what changed in the props, to the games that take them.
+fn send_props(h: &Handle, out: Vec<props::Out>) {
+    for o in out {
+        let to = o.to.map_or(Target::All, Target::Player);
+        h.emit_for_feature(to, larp_net::world::ATTACHED_PROPS, props::EVENT, o.args);
+    }
+}
+
+/// `props.attach` and `props.detach` for resource copy `owner`.
+fn props_api(vm: &Vm, handle: &Handle, all: &std::rc::Rc<std::cell::RefCell<props::Props>>, owner: u64) -> Result<(), String> {
+    let (h, state) = (handle.clone(), all.clone());
+    vm.function("props", "attach", move |_, (id, model, bone, offset, rotation): (u32, String, Value, Option<mlua::Table>, Option<mlua::Table>)| {
+        let fail = |why: &str| mlua::Error::runtime(format!("props.attach: {why}"));
+        let model = props::model(&model).ok_or_else(|| fail("the model is up to 16 hex digits, not 0"))?;
+        let tag = match &bone {
+            Value::String(s) => props::bone(Some(&s.to_string_lossy()), None),
+            Value::Integer(n) => props::bone(None, Some(*n as f64)),
+            Value::Number(n) => props::bone(None, Some(*n)),
+            _ => props::bone(None, None),
+        }.map_err(|why| fail(&why))?;
+        let xyz = |t: Option<mlua::Table>| -> mlua::Result<[f32; 3]> {
+            let Some(t) = t else { return Ok([0.; 3]) };
+            let get = |k: &str| t.raw_get::<Option<f32>>(k).map(|v| v.unwrap_or(0.));
+            Ok([get("x")?, get("y")?, get("z")?])
+        };
+        let (offset, rotation) = (xyz(offset)?, xyz(rotation)?);
+        if !props::fits(offset, rotation) {
+            return Err(fail(&format!("offset within {} m and turns within {} degrees", props::FURTHEST, props::MOST_TURN)));
+        }
+        if h.player(id).is_none() {
+            return Ok((None, Some("no such player".to_owned())));
+        }
+        let prop = props::Prop { holder: id, model, tag, offset, rotation };
+        let made = state.borrow_mut().attach(owner, prop, Instant::now());
+        Ok(match made {
+            Ok((n, out)) => {
+                send_props(&h, vec![out]);
+                (Some(n), None)
+            }
+            Err(why) => (None, Some(why)),
+        })
+    })?;
+    let (h, state) = (handle.clone(), all.clone());
+    vm.function("props", "detach", move |_, n: u64| {
+        let out = state.borrow_mut().detach(owner, n);
+        Ok(out.map(|o| send_props(&h, vec![o])).is_some())
+    })?;
+    Ok(())
+}
+
 fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer: Option<larp_net::fluxer::Account>, car: Option<Option<(u32, bool)>>) -> Json {
     let mut j = serde_json::json!({"id": p.id, "name": p.name, "key": p.key, "zone": zone.unwrap_or(0)});
     // Signed in with Fluxer: who on Fluxer (ids are text: too long for a number).
