@@ -43,6 +43,8 @@ pub const RADIO2_VOICE: u32 = 16384;
 pub const LOCAL_POPULATION: u32 = 32768;
 /// The held player's visual pose during a close-range grapple.
 pub const GRAPPLE: u32 = 524288;
+/// A client can ask the server to recheck a continuing grip on a pose frame.
+pub const GRAPPLE_RENEW: u32 = 1 << 26;
 /// A game that also takes FasterMP's own sounds (`.opus`) from a server's files
 /// ([`crate::streams`]), on top of [`STREAM_FILES`]. Without it a game is not offered them.
 /// Servers accept it; a game withholds it until it plays them.
@@ -70,9 +72,9 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY; // MAP stays off
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | GRAPPLE_RENEW | STREAM_SOUNDS | GESTURES | GESTURE_READY; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 21] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, RADIO2_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE, STREAM_SOUNDS, GESTURES, GESTURE_READY];
+const FEATURES: [u32; 22] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, RADIO2_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE, GRAPPLE_RENEW, STREAM_SOUNDS, GESTURES, GESTURE_READY];
 
 /// The Police category also contains story characters. Only the dispatch
 /// models in the bundled list can be linked to parked patrol cars.
@@ -143,6 +145,7 @@ const _: () = {
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
     if bits & GESTURES == 0 { bits &= !GESTURE_READY; }
+    if bits & GRAPPLE == 0 { bits &= !GRAPPLE_RENEW; }
     (bits != 0).then_some(bits)
 }
 pub fn offer() -> Option<u32> {
@@ -213,7 +216,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | GRAPPLE_RENEW | STREAM_SOUNDS | GESTURES | GESTURE_READY));
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
         assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
@@ -224,6 +227,31 @@ mod tests {
         assert_eq!(accepted(None), None);
         assert_eq!(accepted(Some(MAP)), None);
         assert_eq!(accepted(Some(SHOVE | MAP)), Some(SHOVE));
+    }
+    #[test]
+    fn wanted_bit_cannot_renew_a_grip() {
+        let wanted = 1 << 24;
+        assert_eq!(accepted(Some(GRAPPLE | wanted)).unwrap() & GRAPPLE_RENEW, 0);
+    }
+    #[test]
+    fn voice_effects_and_grab_renewal_do_not_negotiate_each_other() {
+        // Both builds support ordinary grabs, so the GRAPPLE dependency alone cannot help.
+        let shared = GRAPPLE | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE;
+        let effects = shared | (1 << 25); // VOICE_EFFECTS in #637
+        let renewal = shared | GRAPPLE_RENEW;
+        for (server, client) in [(effects, renewal), (renewal, effects)] {
+            assert_eq!(negotiate(server, Some(client)), Some(shared));
+        }
+        assert_eq!(negotiate(renewal, Some(renewal)), Some(renewal));
+    }
+    #[test]
+    fn renewing_a_grab_requires_playback_and_both_offers() {
+        let both = GRAPPLE | GRAPPLE_RENEW;
+        assert_eq!(accepted(Some(both)), Some(both));
+        assert_eq!(accepted(Some(GRAPPLE_RENEW)), None);
+        assert_eq!(offer_without(GRAPPLE).unwrap() & both, 0);
+        assert_eq!(offer_without(GRAPPLE_RENEW).unwrap() & both, GRAPPLE);
+        assert_eq!(negotiate(GRAPPLE, offer()), Some(GRAPPLE));
     }
     #[test]
     fn car_looks_needs_both_sides() {
@@ -246,7 +274,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | GRAPPLE_RENEW | STREAM_SOUNDS | GESTURES | GESTURE_READY));
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {

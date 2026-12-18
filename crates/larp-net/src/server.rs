@@ -173,7 +173,12 @@ pub trait Scripts: Send + Sync {
     /// Player `player` is in (after their welcome).
     fn joined(&self, player: &PlayerInfo);
     /// Player `player` left for good (not a reload, not a takeover).
-    fn left(&self, player: &PlayerInfo);
+    /// `reason` is why, as far as the server can tell: `"quit"` (their game
+    /// said goodbye), `"crashed"` (their game said it crashed), `"timeout"`
+    /// (nothing came from them for too long), `"kicked"` (the server closed
+    /// it: a kick, a ban or the anticheat), `"stopped"` (the server is
+    /// stopping) or `"lost"` (any other end without a goodbye).
+    fn left(&self, player: &PlayerInfo, reason: &'static str);
     /// Player `from` sent event `name` (`net.emit` in a client script).
     fn event(&self, from: u32, name: String, args: Vec<serde_json::Value>);
     /// Player `from` sent a command line (`name args...`).
@@ -309,15 +314,26 @@ pub const HANDOVER_NEAR: f32 = 100.0;
 pub const TAKE_WITHIN: f32 = 15.0;
 /// How often the world is sent again, so clocks don't drift apart.
 const WORLD_EVERY: Duration = Duration::from_secs(60);
-/// Why a client that said goodbye went, for the log: the game's exit code says
-/// whether it was closed or crashed.
-fn goodbye(code: Option<u32>) -> String {
+/// Why a client that said goodbye went, for the scripts ([`Scripts::left`])
+/// and the log: the game's exit code says whether it was closed or crashed.
+fn goodbye(code: Option<u32>) -> (&'static str, String) {
     match code {
-        None => "said bye".to_owned(),
-        Some(0) => "closed the game".to_owned(),
+        None => ("quit", "said bye".to_owned()),
+        Some(0) => ("quit", "closed the game".to_owned()),
         // DXGI_ERROR_DEVICE_*: what larp ends with when the graphics card is gone.
-        Some(code @ 0x887A_0005..=0x887A_0020) => format!("the graphics card stopped ({code:08x})"),
-        Some(code) => format!("the game crashed ({code:08x})"),
+        Some(code @ 0x887A_0005..=0x887A_0020) => ("crashed", format!("the graphics card stopped ({code:08x})")),
+        Some(code) => ("crashed", format!("the game crashed ({code:08x})")),
+    }
+}
+
+/// Why a connection that ended without a goodbye went, for the scripts.
+/// Only the server closes a player's connection while they are in: a kick, a
+/// ban, the anticheat, or the server stopping (told apart by the caller).
+fn cut(e: &quinn::ConnectionError) -> &'static str {
+    match e {
+        quinn::ConnectionError::TimedOut => "timeout",
+        quinn::ConnectionError::LocallyClosed => "kicked",
+        _ => "lost",
     }
 }
 
@@ -332,12 +348,12 @@ fn lost(error: &str, still: Option<Duration>) -> String {
 
 /// What a client whose connection just went had still said: a goodbye and the
 /// end of the connection can come together, and either may be seen first.
-async fn last_words(incoming: &mut mpsc::Receiver<Result<Option<ClientMsg>, Error>>) -> Option<String> {
+async fn last_words(incoming: &mut mpsc::Receiver<Result<Option<ClientMsg>, Error>>) -> Option<(&'static str, String)> {
     let words = async {
         while let Some(Ok(Some(msg))) = incoming.recv().await {
             match msg {
                 ClientMsg::Bye { code } => return Some(goodbye(code)),
-                ClientMsg::Away => return Some("away for a moment".to_owned()),
+                ClientMsg::Away => return Some(("lost", "away for a moment".to_owned())),
                 _ => {}
             }
         }
@@ -795,6 +811,8 @@ struct Hub {
     streams: Arc<crate::streams::Store>,
     voice_policy: Option<VoicePolicy>,
     scripts: Option<Arc<dyn Scripts>>,
+    /// The server is stopping: its own close of a connection is no kick.
+    stopping: bool,
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
     /// Per NPC, the games that culled it lately, and until when they aren't
@@ -2264,6 +2282,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         streams: Arc::default(),
         voice_policy: None,
         scripts: None,
+        stopping: false,
     }));
     let log: Log = Arc::new(log);
     let hub2 = shared.clone();
@@ -2279,6 +2298,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
             let incoming = tokio::select! {
                 biased;
                 () = stopped.notified() => {
+                    hub(&hub2).stopping = true;
                     endpoint.close(4u32.into(), STOPPED);
                     endpoint.wait_idle().await;
                     None
@@ -4097,7 +4117,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let sent = write_msg(&mut send, &welcome).await;
     drop(welcome);
     if let Err(e) = sent {
-        depart(&shared, &me, conn.stable_id(), &log);
+        depart(&shared, &me, conn.stable_id(), "lost", &log);
         return Err(e);
     }
     {
@@ -4178,7 +4198,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     // The last compact pose this player sent, for crate::pose_change.
     let mut last_pose: Option<bytes::Bytes> = None;
     let mut heard = Instant::now();
-    let ended = loop {
+    let (left, ended) = loop {
         tokio::select! {
             msg = incoming.recv() => match msg.unwrap_or(Ok(None)) {
                 Ok(Some(msg)) => match msg {
@@ -4497,14 +4517,14 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                     }
                     ClientMsg::Bye { code } => break goodbye(code),
-                    ClientMsg::Away => break "away for a moment".to_owned(),
-                    other => break format!("out of turn: {other:?}"),
+                    ClientMsg::Away => break ("lost", "away for a moment".to_owned()),
+                    other => break ("lost", format!("out of turn: {other:?}")),
                 },
-                Ok(None) => break "closed its stream".to_owned(),
+                Ok(None) => break ("lost", "closed its stream".to_owned()),
                 // Either reader may be the first to see the connection go: both say why the same way.
                 Err(e) => break match conn.close_reason() {
-                    Some(why) => lost(&why.to_string(), moved.map(|at| heard.saturating_duration_since(at))),
-                    None => e.to_string(),
+                    Some(why) => (cut(&why), lost(&why.to_string(), moved.map(|at| heard.saturating_duration_since(at)))),
+                    None => ("lost", e.to_string()),
                 },
             },
             datagram = conn.read_datagram() => { if datagram.is_ok() { heard = Instant::now(); } match datagram {
@@ -4532,9 +4552,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                     }
                 }
-                Ok(bytes) if bytes.first() == Some(&crate::grapple::TAG) => {
-                    if grab_frames.take() && let Some(f) = crate::grapple::Frame::decode(&bytes)
-                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f)
+                Ok(bytes) if matches!(bytes.first(), Some(&crate::grapple::TAG | &crate::grapple::RENEW_TAG)) => {
+                    if grab_frames.take() && let Some((f, bytes, renew)) = crate::grapple::Frame::from_actor(bytes, negotiated)
+                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f, renew)
                     {
                         out.direct(&conn, Lane::Pose, bytes);
                     }
@@ -4803,7 +4823,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 },
                 Err(e) => break match last_words(&mut incoming).await {
                     Some(said) => said,
-                    None => lost(&e.to_string(), moved.map(|at| heard.saturating_duration_since(at))),
+                    None => (cut(&e), lost(&e.to_string(), moved.map(|at| heard.saturating_duration_since(at)))),
                 },
             } },
         }
@@ -4821,8 +4841,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+    let left = if left == "kicked" && hub(&shared).stopping { "stopped" } else { left };
     // Taken over by the same player's new connection: they are still in.
-    let old = if depart(&shared, &me, conn.stable_id(), &log) { "" } else { "old connection " };
+    let old = if depart(&shared, &me, conn.stable_id(), left, &log) { "" } else { "old connection " };
     log(format!("#{id} {} {old}out: {ended}", me.name));
     conn.close(0u32.into(), b"bye");
     Ok(())
@@ -4928,7 +4949,7 @@ fn take_if_current<T>(peers: &mut BTreeMap<u32,T>, id: u32, current: impl FnOnce
 
 /// Takes a player out, with what was theirs: false if `connection` is not
 /// theirs any more.
-fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> bool {
+fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, reason: &'static str, log: &Log) -> bool {
     let id = me.id;
     let (handed, removed, scripts) = {
         let mut h = hub(shared);
@@ -4950,7 +4971,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
         (handed, removed, scripts)
     };
     // External callbacks and logs must not run with the hub locked.
-    if let Some(s) = scripts { s.left(me); }
+    if let Some(s) = scripts { s.left(me, reason); }
     for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
     for oid in removed { log(format!("object {oid} removed (no one left)")); }
     true
@@ -4962,7 +4983,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::GRAPPLE_RENEW | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);
@@ -5111,14 +5132,15 @@ mod last_words_tests {
                 tx.try_send(s).unwrap();
             }
             drop(tx);
-            rt.block_on(last_words(&mut rx))
+            rt.block_on(last_words(&mut rx)).map(|(reason, words)| format!("{reason}: {words}"))
         };
         let gone = || Err(Error::Io("connection lost".into()));
         let ping = || Ok(Some(ClientMsg::Ping { to: 1, nonce: 2 }));
-        assert_eq!(after(vec![ping(), Ok(Some(ClientMsg::Bye { code: Some(0) })), Ok(None)]).as_deref(), Some("closed the game"));
-        assert_eq!(after(vec![Ok(Some(ClientMsg::Bye { code: None })), gone()]).as_deref(), Some("said bye"));
+        assert_eq!(after(vec![ping(), Ok(Some(ClientMsg::Bye { code: Some(0) })), Ok(None)]).as_deref(), Some("quit: closed the game"));
+        assert_eq!(after(vec![Ok(Some(ClientMsg::Bye { code: None })), gone()]).as_deref(), Some("quit: said bye"));
+        assert_eq!(after(vec![Ok(Some(ClientMsg::Bye { code: Some(0xC000_0005) })), gone()]).as_deref(), Some("crashed: the game crashed (c0000005)"));
         // Keeps their place, as when it is read in time.
-        assert_eq!(after(vec![Ok(Some(ClientMsg::Away)), gone()]).as_deref(), Some("away for a moment"));
+        assert_eq!(after(vec![Ok(Some(ClientMsg::Away)), gone()]).as_deref(), Some("lost: away for a moment"));
         // Gone without a word.
         assert_eq!(after(vec![ping(), gone()]), None);
         assert_eq!(after(vec![Ok(None)]), None);

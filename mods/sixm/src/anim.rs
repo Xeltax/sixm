@@ -569,7 +569,7 @@ fn vk_at(scan: u32) -> u32 {
 }
 
 /// Whether the player asks to walk: W, A, S or D, or the left stick.
-fn moving_input(m: &Mod) -> bool {
+pub(crate) fn moving_input(m: &Mod) -> bool {
     WASD.iter().any(|&key| m.key_down(key_at(key, vk_at)))
         || crate::pad_source::sample(m).is_some_and(|p| p.left_x.hypot(p.left_y) > STICK_MOVES)
 }
