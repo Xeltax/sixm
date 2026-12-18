@@ -152,6 +152,7 @@ mod low_fps;
 mod takeoff;
 mod things;
 mod held;
+mod attached;
 mod titlecrash;
 mod scene;
 #[cfg(windows)]

@@ -38,6 +38,12 @@ const STEADY: Duration = Duration::from_millis(250);
 const IN_HAND: f32 = 0.35;
 /// Tags of the right hand in games of this family, for `held try`.
 const HAND_TAGS: [i32; 3] = [22798, 57005, 28422];
+/// The server scripts' props ([`crate::attached`]) are wanted under their
+/// number with this bit: apart from the server's things, a trial's (0) and a
+/// clip's (`u64::MAX` has it too, but the server never counts that high).
+const SCRIPT: u64 = 1 << 63;
+/// Bone indexes looked up for the scripts' props, kept per body and tag.
+const KEPT_BONES: usize = 128;
 
 /// Where a thing belongs: on somebody's body, or out in the world.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -102,8 +108,8 @@ fn publication_due(present: bool, asked: Option<Instant>, now: Instant) -> bool 
 /// Our own item: what was seen last, and since when.
 struct Own { item: Guid, model: u64, since: Instant, prop: Option<Prop>, at: Vector3 }
 
-struct State { rows: Vec<Row>, gone: Vec<Gone>, frame: Option<Instant>, own: Option<Own>, asked: Option<Instant>, next: Option<Instant>, made: Option<Instant>, trial: Option<(Prop, Instant)> }
-impl State { const fn new() -> Self { State { rows: Vec::new(), gone: Vec::new(), frame: None, own: None, asked: None, next: None, made: None, trial: None } } }
+struct State { rows: Vec<Row>, gone: Vec<Gone>, frame: Option<Instant>, own: Option<Own>, asked: Option<Instant>, next: Option<Instant>, made: Option<Instant>, trial: Option<(Prop, Instant)>, bones: Vec<((Guid, u16), Option<u16>)> }
+impl State { const fn new() -> Self { State { rows: Vec::new(), gone: Vec::new(), frame: None, own: None, asked: None, next: None, made: None, trial: None, bones: Vec::new() } } }
 
 /// What a clip of ours puts in our hand (anim.play's prop), until it ends.
 /// Apart from `STATE`: set from the anim tick, which runs before ours.
@@ -162,6 +168,14 @@ pub fn command(m: &Mod, words: &[&str]) -> Result<String, String> {
 fn bone_by_tag(m: &Mod, ped: Guid, tag: i32) -> Option<u16> {
     let i = m.call(n::GET_PED_BONE_INDEX, &Args::new().guid(ped).int(tag))?.int();
     u16::try_from(i).ok().filter(|&b| usize::from(b) < crate::pose::bone_count(ped).unwrap_or(0))
+}
+
+/// The index of the bone with tag `tag` on `ped`: `Some(None)` when it has
+/// none, `None` when the game didn't say.
+fn tag_bone(m: &Mod, ped: Guid, tag: u16) -> Option<Option<u16>> {
+    let i = m.call(n::GET_PED_BONE_INDEX, &Args::new().guid(ped).int(i32::from(tag)))?.int();
+    let count = crate::pose::bone_count(ped)?;
+    Some(u16::try_from(i).ok().filter(|&b| usize::from(b) < count))
 }
 
 /// The bone `item` hangs nearest to, and how far off (m).
@@ -462,8 +476,10 @@ fn tell(prop: Option<Prop>, there: Option<(u64, u64, Prop)>) -> Option<ThingActi
     }
 }
 
-fn own(m: &Mod, me: Guid, was: Option<Own>, now: Instant) -> Option<Own> {
+fn own(m: &Mod, me: Guid, was: Option<Own>, now: Instant, made: &[Guid]) -> Option<Own> {
     let (item, model) = in_hand(m, me)?;
+    // One we made and hung there ourselves is nobody's item to tell about.
+    if made.contains(&item) { return None; }
     let mut o = match was {
         Some(o) if o.item == item && o.model == model => o,
         _ => Own { item, model, since: now, prop: None, at: Vector3::default() },
@@ -521,7 +537,7 @@ pub fn tick(m: &Mod) {
     let now = Instant::now();
     {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if !enabled() && s.rows.is_empty() && s.trial.is_none() && given().is_none() { return; }
+        if !enabled() && s.rows.is_empty() && s.trial.is_none() && given().is_none() && !crate::attached::any() { return; }
         let due = s.next.is_none_or(|t| now >= t);
         let moving = s.rows.iter().any(Row::gliding);
         if !due && !moving { s.frame = None; return; }
@@ -566,6 +582,7 @@ pub fn tick(m: &Mod) {
             want.push(Want { id: t.id, prop: t.prop, on, away: a.distance(b) });
         }
     }
+    if let Some(me) = me { scripts_props(m, me, &mut s.bones, &mut want); }
     let mut want = choose(want);
     s.trial = s.trial.filter(|t| now < t.1);
     let given = given();
@@ -607,7 +624,8 @@ pub fn tick(m: &Mod) {
         let there = held.iter().find(|t| id.is_some_and(|me| t.place == (Place::Attached { holder: me, slot: Slot::Right })));
         // Let go of what the server has in our hand?
         let was = had.as_ref().filter(|o| o.prop.is_some()).map(|o| (o.item, o.model, o.at));
-        s.own = me.and_then(|me| own(m, me, had, now));
+        let made: Vec<Guid> = s.rows.iter().filter_map(|r| match r.stage { Stage::Hold(g) | Stage::Bad(g) => Some(g), _ => None }).collect();
+        s.own = me.and_then(|me| own(m, me, had, now, &made));
         if let (Some((item, model, at)), Some(t)) = (was, there)
             && me.is_some() && s.own.as_ref().is_none_or(|o| o.item != item) && t.prop.model == model
             && at != Vector3::default() && s.gone.iter().all(|g| g.id != t.id) && let_go(m, item, model) {
@@ -633,6 +651,34 @@ pub fn tick(m: &Mod) {
     else { s.gone.clear(); }
     // A command while this ran can't be: both are on the game's thread.
     put(s);
+}
+
+/// The server scripts' props near us, on their holders' copies or on us (`me`).
+fn scripts_props(m: &Mod, me: Guid, bones: &mut Vec<((Guid, u16), Option<u16>)>, want: &mut Vec<Want>) {
+    let all = crate::attached::all();
+    if all.is_empty() { return; }
+    let mine = crate::net::with_client(|c| c.with_view(|v| v.id)).flatten();
+    let Some(at) = game::coords(m, me) else { return };
+    for (id, h) in all {
+        let ped = if Some(h.holder) == mine { Some(me) } else { crate::puppets::ped_of(h.holder) };
+        let Some(ped) = ped else { continue };
+        let Some(away) = game::coords(m, ped).map(|p| at.distance(p)).filter(|d| *d <= NEAR) else { continue };
+        let bone = match bones.iter().find(|(k, _)| *k == (ped, h.tag)) {
+            Some((_, b)) => *b,
+            None => {
+                // Each body's own skeleton says where the tag is; asked once
+                // it answers.
+                let Some(b) = tag_bone(m, ped, h.tag) else { continue };
+                crate::stats::event(format!("ev=attach_bone tag={} index={}", h.tag, b.map_or(-1, i32::from)));
+                if bones.len() >= KEPT_BONES { bones.clear(); }
+                bones.push(((ped, h.tag), b));
+                b
+            }
+        };
+        let Some(bone) = bone else { continue };
+        let prop = Prop { model: h.model, bone, offset: Some(h.offset), rotation: Some(h.rotation) };
+        want.push(Want { id: SCRIPT | id, prop, on: On::Body(ped), away });
+    }
 }
 
 /// The mod goes: what we made goes with it. One asked for in the last moment
