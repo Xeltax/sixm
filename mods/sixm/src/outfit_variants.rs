@@ -244,7 +244,9 @@ pub(super) fn with_drawn_categories<R>(ped: Guid, f: impl FnOnce(usize, usize, &
 /// The name of the collection made at run time (kind 3) `ped` was made from. The
 /// game writes it in the record it makes for a look (0xb46d54), which the ped
 /// keeps. Seen in the game: 22 peds of 22, each with the name it was asked by.
-pub(super) fn made_from(ped: Guid) -> Option<[u32; 2]> {
+/// `Some(None)` when every record was read and none is such a look; `None`
+/// when any of it can't be read.
+pub(super) fn made_from(ped: Guid) -> Option<Option<[u32; 2]>> {
     with_ped(ped, |b, obj, _| {
         let handle = read::<u32>(obj.checked_add(0x9c)?)?;
         let appearance = unsafe {
@@ -255,11 +257,14 @@ pub(super) fn made_from(ped: Guid) -> Option<[u32; 2]> {
         let n = read::<u32>(appearance.checked_add(0x154)?)? as usize;
         if n > MOST { return None; }
         let array = read::<usize>(appearance.checked_add(0x158)?)?;
-        (0..n).find_map(|i| {
+        for i in 0..n {
             let record = read::<usize>(array.checked_add(i * 8)?)?;
             let d = read::<[u32; 3]>(record.checked_add(0x3e0)?)?;
-            (d[2] & 15 == 3).then_some([d[0], d[1]])
-        })
+            if d[2] & 15 == 3 {
+                return Some(Some([d[0], d[1]]));
+            }
+        }
+        Some(None)
     })
 }
 /// Positive = locally rebuilt the actual clone-selected named preset; known

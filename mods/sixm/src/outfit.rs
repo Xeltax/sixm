@@ -186,8 +186,8 @@ pub(crate) fn preset_of(ped: Guid) -> Option<Option<u32>> {
 }
 
 /// The look made to measure (`made`) `ped` was made from, by the two words that
-/// name it. None for any other ped, and while it can't be read.
-pub(crate) fn made_from(ped: Guid) -> Option<[u32; 2]> {
+/// name it: `Some(None)` for any other ped, `None` while it can't be read.
+pub(crate) fn made_from(ped: Guid) -> Option<Option<[u32; 2]>> {
     variants::made_from(ped)
 }
 

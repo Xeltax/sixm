@@ -16,7 +16,8 @@
 //!   ped is, however late it comes and wherever it stands. And the game counts
 //!   the requests in its line ([`crate::pool::people_line`]): once it has
 //!   none, ours was answered, so a look nobody wears by [`LOOK_KEPT`] after
-//!   that had its request answered with nobody ([`Shop::settle`]).
+//!   that, in a scan where every ped's look was read, had its request
+//!   answered with nobody ([`Shop::settle`]).
 //! - A look is given back when every ped asked for in it has come and is
 //!   gone, or was answered with nobody. Until then it is kept, and the same
 //!   person asked for again is made from it ([`Shop::again`]): trying again
@@ -360,7 +361,7 @@ impl Shop {
 /// look: it is the person asked for either way.
 pub(crate) fn made_by(request: u64, ped: Guid) -> bool {
     let name = shop().as_ref().and_then(|s| s.asked(request));
-    name.is_some() && crate::outfit::made_from(ped) == name
+    name.is_some() && crate::outfit::made_from(ped).flatten() == name
 }
 
 /// `ped` came, of this `request`: its look is kept for as long as they are there.
@@ -482,18 +483,22 @@ impl Shop {
     /// (not the one in flight), and nobody has come in them for [`LOOK_KEPT`]
     /// since the game's line (`line`, the requests in it) was first seen empty
     /// after they were last asked for. A request leaves the line when it is
-    /// answered, so none of theirs is left to come. A ped that comes meanwhile
-    /// is known by [`Shop::late`] first, and its look held as ever. Their
+    /// answered, so none of theirs is left to come. That nobody came is known
+    /// only from a scan of the game's people in which every one was read
+    /// (`whole`, the scan [`Shop::late`] was just given): one ped whose look
+    /// can't be read could be wearing it, so such a scan proves nothing and
+    /// the look waits for one that does. A ped seen in it, then or later, is
+    /// known by [`Shop::late`] first, and its look held as ever. Their
     /// requests are closed and the number of looks so settled given: the
     /// looks go back in [`Shop::done`] once no ped is in them. A line that
     /// can't be read settles nothing.
-    fn settle(&mut self, now: Instant, line: Option<u32>) -> usize {
+    fn settle(&mut self, now: Instant, line: Option<u32>, whole: bool) -> usize {
         let asking = self.asking;
         let mut settled = 0;
         for l in self.looks.iter_mut().filter(|l| l.open > 0 && asking.is_none_or(|n| !l.named(n))) {
             match l.drained {
                 None if line == Some(0) => l.drained = Some(now),
-                Some(t) if now.saturating_duration_since(t) >= LOOK_KEPT => {
+                Some(t) if whole && now.saturating_duration_since(t) >= LOOK_KEPT => {
                     (l.open, l.drained) = (0, None);
                     settled += 1;
                 }
@@ -587,16 +592,17 @@ impl Shop {
             }
             HelperState::Here { .. } => true,
         });
+        let mut whole = false;
         if shop.looks.iter().any(|l| l.open > 0 && shop.asking.is_none_or(|n| !l.named(n))) {
             let models: HashSet<u64> = shop.looks.iter().filter(|l| l.open > 0).map(|l| l.model).collect();
-            let peds = crate::pool::ped_snapshot().unwrap_or_default().into_iter();
-            let peds = peds.filter(|&g| world::model_of(m, g).is_some_and(|model| models.contains(&model)));
-            for _ in shop.late(peds.filter_map(|g| Some((g, crate::outfit::made_from(g)?)))) {
+            let (wearers, all_read) = wearers(m, &models);
+            whole = all_read;
+            for _ in shop.late(wearers.into_iter()) {
                 m.log("people: someone made to measure came after they were given up: taken away");
             }
         }
         let line = crate::pool::people_line();
-        let settled = shop.settle(Instant::now(), line);
+        let settled = shop.settle(Instant::now(), line, whole);
         if settled > 0 {
             m.log(&format!(
                 "people: {settled} asked for in looks made to measure were answered with nobody (the game's line is empty and nobody came in them): their looks go back"
@@ -636,6 +642,29 @@ impl Shop {
             "{all} looks held, {waiting} waiting for their person; {given_up} held for people who never came or came late (at most {MOST_GIVEN_UP})"
         )
     }
+}
+
+/// The game's people of `models` made from a look made to measure, with the
+/// name of that look, and whether all was read: the game's list, the model of
+/// each ped in it, and the look of each of those models. One not read could
+/// be wearing any of our looks, so a scan with one is no proof that nobody
+/// does ([`Shop::settle`]).
+fn wearers(m: &Mod, models: &HashSet<u64>) -> (Vec<(Guid, [u32; 2])>, bool) {
+    let Some(peds) = crate::pool::ped_snapshot() else { return (Vec::new(), false) };
+    let mut found = Vec::new();
+    let mut whole = true;
+    for g in peds {
+        match world::model_of(m, g) {
+            Some(model) if !models.contains(&model) => {}
+            Some(_) => match crate::outfit::made_from(g) {
+                Some(Some(name)) => found.push((g, name)),
+                Some(None) => {}
+                None => whole = false,
+            },
+            None => whole = false,
+        }
+    }
+    (found, whole)
 }
 
 fn arrived(m: &Mod, model: u64, at: Vector3, before: &HashSet<Guid>) -> Option<Guid> {
@@ -1112,33 +1141,75 @@ mod tests {
         // nothing: the look waits as before.
         let mut shop = given_up(1);
         for s in 0..100 {
-            assert_eq!(shop.settle(at(s), Some(1)) + shop.settle(at(s), None), 0);
+            assert_eq!(shop.settle(at(s), Some(1), true) + shop.settle(at(s), None, true), 0);
         }
         assert_eq!(shop.looks[0].open, 1);
         // Empty: answered. Not given back before LOOK_KEPT, in case its ped
         // is on its way into the game's list of people.
-        assert_eq!(shop.settle(at(100), Some(0)), 0);
-        assert_eq!(shop.settle(at(105), Some(3)), 0, "others asked for since are not ours");
+        assert_eq!(shop.settle(at(100), Some(0), true), 0);
+        assert_eq!(shop.settle(at(105), Some(3), true), 0, "others asked for since are not ours");
         assert!(shop.done(at(105), |_| Some(false)).is_empty());
-        assert_eq!(shop.settle(at(110), Some(3)), 1);
+        assert_eq!(shop.settle(at(110), Some(3), true), 1);
         assert_eq!(shop.done(at(110), |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [1]);
         assert_eq!(shop.given_up(), 0);
         // Its ped comes meanwhile: known first, taken away, and its look held.
         let mut shop = given_up(2);
-        shop.settle(at(0), Some(0));
+        shop.settle(at(0), Some(0), true);
         assert_eq!(shop.late([(ped(1), [2, 9])].into_iter()), [ped(1)]);
-        assert_eq!(shop.settle(at(20), Some(0)), 0);
+        assert_eq!(shop.settle(at(20), Some(0), true), 0);
         assert!(shop.done(at(20), |_| Some(true)).is_empty());
         // Asked for again: that request is waited for anew.
         let mut shop = given_up(3);
-        shop.settle(at(0), Some(0));
+        shop.settle(at(0), Some(0), true);
         shop.again(5, 7, [0.0; 3]).unwrap();
-        assert_eq!(shop.settle(at(20), Some(0)), 0, "in flight");
+        assert_eq!(shop.settle(at(20), Some(0), true), 0, "in flight");
         shop.asking = None;
-        assert_eq!(shop.settle(at(20), Some(1)), 0, "the line had not been seen empty since");
-        assert_eq!(shop.settle(at(21), Some(0)), 0);
-        assert_eq!(shop.settle(at(31), Some(0)), 1);
+        assert_eq!(shop.settle(at(20), Some(1), true), 0, "the line had not been seen empty since");
+        assert_eq!(shop.settle(at(21), Some(0), true), 0);
+        assert_eq!(shop.settle(at(31), Some(0), true), 1);
         assert_eq!((shop.looks[0].open, shop.done(at(31), |_| Some(false)).len()), (0, 1));
+    }
+
+    #[test]
+    fn a_look_goes_back_only_after_a_scan_that_read_everyone() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        // The line is empty and the wait is over, but one ped's look couldn't
+        // be read: it could be wearing this one, so the look stays, scan
+        // after scan, for as long as none reads everyone.
+        let mut shop = given_up(1);
+        shop.settle(at(0), Some(0), true);
+        for s in 10..100 {
+            assert_eq!(shop.settle(at(s), Some(0), false), 0);
+            assert!(shop.done(at(s), |_| Some(false)).is_empty());
+        }
+        assert_eq!((shop.looks[0].open, shop.given_up()), (1, 1));
+        // A later scan reads that ped, wearing it: taken away, and its look
+        // held until it is gone, whatever the scans say meanwhile.
+        assert_eq!(shop.late([(ped(1), [1, 9])].into_iter()), [ped(1)]);
+        for s in 100..130 {
+            assert_eq!(shop.settle(at(s), Some(0), true) + shop.settle(at(s), Some(0), false), 0);
+            assert!(shop.done(at(s), |_| Some(true)).is_empty());
+            shop.retire(at(s), |_| Some(true), |_| {});
+        }
+        assert_eq!(shop.looks[0].peds.len(), 1);
+        shop.retire(at(130), |_| Some(false), |_| {});
+        assert!(shop.done(at(130), |_| Some(false)).is_empty(), "kept LOOK_KEPT after it went");
+        assert_eq!(shop.done(at(141), |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [1]);
+        // One that comes after a missed read and after the wait, before any
+        // whole scan: still known by its look's name, never given back under it.
+        let mut shop = given_up(2);
+        shop.settle(at(0), Some(0), true);
+        assert_eq!(shop.settle(at(30), Some(0), false), 0);
+        assert_eq!(shop.late([(ped(2), [2, 9])].into_iter()), [ped(2)]);
+        assert_eq!(shop.settle(at(31), Some(0), true), 0);
+        assert!(shop.done(at(31), |_| Some(true)).is_empty());
+        // A whole scan that finds nobody in it: settled then, not before.
+        let mut shop = given_up(3);
+        shop.settle(at(0), Some(0), true);
+        assert_eq!(shop.settle(at(30), Some(0), false), 0);
+        assert_eq!(shop.settle(at(31), Some(0), true), 1);
+        assert_eq!(shop.done(at(31), |_| Some(false)).len(), 1);
     }
 
     #[test]
@@ -1157,7 +1228,7 @@ mod tests {
             shop.looks.push(Look { at: place, ..look(s + 1) });
             not_found_in(&mut shop, request);
             // Then the turn of the game: the line is empty.
-            shop.settle(now, Some(0));
+            shop.settle(now, Some(0), true);
             shop.done(now, |_| Some(false));
             most = most.max(shop.given_up());
         }
