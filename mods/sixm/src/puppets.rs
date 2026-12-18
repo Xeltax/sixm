@@ -8433,7 +8433,7 @@ mod tests {
             .scan(30.0f32, |v, i| {
                 let s = state(i * 100, 0.0, *v);
                 *v -= 1.0;
-                Some(s)
+                Some((s, t))
             })
             .collect();
         let mut x = 0.0;
