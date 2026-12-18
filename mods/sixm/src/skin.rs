@@ -328,9 +328,11 @@ struct Even {
 }
 
 /// The game takes a moment to count a body as its player's, and changes its
-/// health then: a made body that had 199 of 200 when it was taken read 76 of
-/// 200 by the next change (bench, 2026-12-18), so every change after the
-/// first took more than half the player's health.
+/// health then: a made body given 199 of 200 read 50 of 130 0.3 s later
+/// (bench, 2026-12-18), and the next change handed on that share (76 of
+/// 200), so every change after the first took more than half the player's
+/// health. 130 is 65 % of 200: the maximum the player's body reads is a part
+/// of what is set ([`made_up`]).
 const COUNTED_AFTER: Duration = Duration::from_millis(300);
 /// How many times it is set again, each [`COUNTED_AFTER`] apart.
 const EVEN_TRIES: u32 = 3;
@@ -348,9 +350,15 @@ fn even_out(m: &Mod) {
         world::set_max_health(m, e.ped, more);
     }
     world::set_health(m, e.ped, h);
+    // The maximum is set in the game's own units: for its player it reads a
+    // part of it (130 for 200, bench 2026-12-18), so 308 is set to read 200.
     m.log(&format!(
-        "skin: health read {health:?} of {max:?} once the game counted the body as ours; set {h} of {}",
-        more.unwrap_or(e.most)
+        "skin: health read {health:?} of {max:?} once the game counted the body as ours; set {h} of {} (raw), reads {:?} of {:?} now (was given {} of {})",
+        more.unwrap_or(e.most),
+        world::health(m, e.ped),
+        world::max_health(m, e.ped),
+        e.health,
+        e.most
     ));
     if e.tries + 1 < EVEN_TRIES {
         state().even = Some(Even { since: Instant::now(), tries: e.tries + 1, ..e });
@@ -835,6 +843,9 @@ mod tests {
         assert_eq!(made_up(100, 100), None);
         assert_eq!(made_up(100, 120), None);
         assert_eq!(made_up(100, 0), None, "unread, or dead: left as set");
+        // As on the bench: 200 set read as 130; 308 set reads as 200 again.
+        assert_eq!(made_up(200, 130), Some(308));
+        assert_eq!(game(308), 200);
     }
 
     #[test]
