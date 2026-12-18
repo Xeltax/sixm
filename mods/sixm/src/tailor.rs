@@ -15,14 +15,15 @@
 //!   given back when every ped asked for in it has come and is gone.
 //! - Until then it is kept, and the same person asked for again is made from
 //!   it ([`Shop::again`]): trying again takes no more of the game's room.
-//!   Only when there is no room left at all is the look that waited longest
-//!   given back ([`Shop::make_room`]): a bound, as nothing says its ped
-//!   won't come.
+//!   A look whose ped may still come is never given back, as nothing says
+//!   it won't: such looks are bounded instead, [`MOST_OPEN_HERE`] on a spot
+//!   and [`MOST_LOOKS`] in all, and past that new ones are refused.
 //! - One that comes late is taken away, again and again if need be, and its
 //!   look is held until the game says it is gone ([`Shop::retire`]).
 //! - That holds over an update too: FasterMP unloads without knowing that its
 //!   people are gone, and one it asked for may come after it. So no look is
-//!   given back then: they are left to the FasterMP loaded next ([`adopt`]).
+//!   given back then: they are left to the FasterMP loaded next, with the
+//!   tries left to take away those that came late ([`adopt`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -52,7 +53,8 @@ const FOUND_WITHIN: f32 = 2.5;
 const ABOVE: f32 = 40.0;
 /// How long a look outlives its ped.
 const LOOK_KEPT: Duration = Duration::from_secs(10);
-/// The most looks in all: the game has room for some 125.
+/// The most looks in all: the game has room for some 125. Past that, new
+/// looks are refused until one goes back.
 const MOST_LOOKS: usize = 120;
 /// The most looks kept for one spot whose ped never came, and how near two
 /// places are the same spot.
@@ -61,11 +63,6 @@ const SAME_SPOT: f32 = 1.5;
 /// How many times one that came late is asked to go, each after the game's
 /// own wait between two deletes of the same ped.
 const MOST_TRIES: u32 = 5;
-/// With no room left in all, how long a look must have waited for its ped
-/// before it may be given back for another (see [`Shop::make_room`]), and how
-/// many such looks are still known by name afterwards.
-const GIVE_UP: Duration = Duration::from_secs(60);
-const MOST_GONE: usize = 64;
 
 struct Order {
     pieces: Pieces,
@@ -103,8 +100,9 @@ enum HelperState {
 #[derive(Debug, PartialEq)]
 struct Retiring {
     ped: Guid,
+    /// How many times it was asked to go, and when it may be asked again.
     tries: u32,
-    last: Option<Instant>,
+    next: Instant,
 }
 
 /// A look the game has for us, and the peds asked for in it.
@@ -115,11 +113,8 @@ struct Look {
     key: u64,
     model: u64,
     at: [f32; 3],
-    /// How many peds asked for in it haven't come, and the number and time of
-    /// the last request made in it.
+    /// How many peds asked for in it haven't come.
     open: u32,
-    request: u64,
-    asked: Instant,
     /// Those that came, and when each was last seen.
     peds: Vec<(Guid, Instant)>,
 }
@@ -138,11 +133,6 @@ struct Shop {
     told: (usize, usize),
     /// Those that came late and are not gone yet.
     retiring: Vec<Retiring>,
-    /// The last request whose ped came.
-    served: u64,
-    /// Looks given back while peds asked for in them had not come: their
-    /// names, models, and how many may still come ([`Shop::make_room`]).
-    gone: Vec<([u32; 2], u64, u32)>,
 }
 
 static SHOP: Mutex<Option<Shop>> = Mutex::new(None);
@@ -219,7 +209,7 @@ impl Shop {
         if self.looks.iter().filter(|l| l.open > 0).filter(near).count() >= MOST_OPEN_HERE {
             Some("too many others never came here")
         } else if self.in_use() >= MOST_LOOKS {
-            Some("the game has no room for another look now")
+            Some("all the looks the game has room for are held for people there or still to come: no other is made until one goes back")
         } else {
             None
         }
@@ -228,36 +218,6 @@ impl Shop {
     /// The room taken in the game: a look for each ped there in it, or one.
     fn in_use(&self) -> usize {
         self.looks.iter().map(|l| l.peds.len().max(1)).sum()
-    }
-
-    /// With no room left in all, gives back the look that has waited longest
-    /// for a ped that never came, so that new looks can be made again.
-    ///
-    /// Nothing we can read says that its ped won't come, so this is a bound,
-    /// not a proof. It is only done when there is no room otherwise, and only
-    /// to a look that: nobody is there in; is not the one in flight; was last
-    /// asked for [`GIVE_UP`] ago or more; and was asked for before a request
-    /// whose ped did come, so the game went on making people after it. If its
-    /// ped comes after all, it is known by the look's name and taken away.
-    fn make_room(&mut self, now: Instant) -> Option<Made> {
-        if self.in_use() < MOST_LOOKS {
-            return None;
-        }
-        let may_go = |l: &&Look| {
-            l.open > 0
-                && l.peds.is_empty()
-                && self.asking.is_none_or(|n| !l.named(n))
-                && l.request < self.served
-                && now.saturating_duration_since(l.asked) >= GIVE_UP
-        };
-        let oldest = self.looks.iter().filter(may_go).min_by_key(|l| l.asked)?;
-        let i = self.looks.iter().position(|l| std::ptr::eq(l, oldest))?;
-        let look = self.looks.remove(i);
-        if self.gone.len() >= MOST_GONE {
-            self.gone.remove(0);
-        }
-        self.gone.push(([look.made.name[0], look.made.name[1]], look.model, look.open));
-        Some(look.made)
     }
 
     /// A look like this one whose ped never came, for another try: its number,
@@ -269,8 +229,6 @@ impl Shop {
         let look = &mut self.looks[i];
         look.at = at;
         look.open += 1;
-        look.request = request;
-        look.asked = Instant::now();
         Some((request, name))
     }
 
@@ -282,13 +240,6 @@ impl Shop {
 
     fn step(&mut self, m: &Mod, model: u64, key: u64, at: Vector3) -> Step {
         let place = [at.x, at.y, at.z];
-        if let Some(look) = self.make_room(Instant::now()) {
-            m.log(&format!(
-                "people: no room for another look: the one waiting longest for its person (over {} s) is given back",
-                GIVE_UP.as_secs()
-            ));
-            look.release(m);
-        }
         let full = self.full(place);
         if let Some((request, name)) = self.again(model, key, place) {
             m.log(&format!("people: asked again in the look still waiting for its person; {}", self.held()));
@@ -344,7 +295,7 @@ impl Shop {
             Ok(look) => {
                 let name = look.name;
                 let request = shop.ask(name);
-                shop.looks.push(Look { made: look, key, model, at: place, open: 1, request, asked: now, peds: Vec::new() });
+                shop.looks.push(Look { made: look, key, model, at: place, open: 1, peds: Vec::new() });
                 return Step::Ready(request, name);
             }
             Err(made::NotMade::Unknown(_)) if since.elapsed() < CATALOGUE_WAIT => {
@@ -405,7 +356,6 @@ impl Shop {
         if let Some(name) = self.asked(request) {
             self.came(name, ped);
             self.asking = None;
-            self.served = request;
         }
     }
 
@@ -431,17 +381,11 @@ impl Shop {
         let mut late = Vec::new();
         for (ped, name) in peds {
             let waiting = |l: &Look| l.open > 0 && l.named(name) && l.peds.iter().all(|p| p.0 != ped);
-            if self.asking != Some(name) && self.looks.iter().any(waiting) {
-                self.came(name, ped);
-            } else if let Some(g) = self.gone.iter_mut().find(|g| g.0 == name && g.2 > 0)
-                && self.retiring.iter().all(|r| r.ped != ped)
-            {
-                // Its look was given back for room: it goes all the sooner.
-                g.2 -= 1;
-            } else {
+            if self.asking == Some(name) || !self.looks.iter().any(waiting) {
                 continue;
             }
-            self.retiring.push(Retiring { ped, tries: 0, last: None });
+            self.came(name, ped);
+            self.retiring.push(Retiring { ped, tries: 0, next: Instant::now() });
             late.push(ped);
         }
         late
@@ -458,7 +402,7 @@ impl Shop {
             if there(r.ped) == Some(false) {
                 return false;
             }
-            if r.last.is_some_and(|t| now.saturating_duration_since(t) < world::DeleteLedger::AGAIN_AFTER) {
+            if now < r.next {
                 return true;
             }
             if r.tries >= MOST_TRIES {
@@ -466,7 +410,7 @@ impl Shop {
                 return false;
             }
             r.tries += 1;
-            r.last = Some(now);
+            r.next = now + world::DeleteLedger::AGAIN_AFTER;
             delete(r.ped);
             true
         });
@@ -575,28 +519,31 @@ impl Shop {
             }
             HelperState::Here { .. } => true,
         });
-        let gone = shop.gone.iter().filter(|g| g.2 > 0).map(|g| g.1);
-        if shop.looks.iter().any(|l| l.open > 0 && shop.asking.is_none_or(|n| !l.named(n))) || gone.clone().next().is_some() {
-            let waiting = shop.looks.iter().filter(|l| l.open > 0).map(|l| l.model);
-            let models: HashSet<u64> = waiting.chain(gone).collect();
+        if shop.looks.iter().any(|l| l.open > 0 && shop.asking.is_none_or(|n| !l.named(n))) {
+            let models: HashSet<u64> = shop.looks.iter().filter(|l| l.open > 0).map(|l| l.model).collect();
             let peds = crate::pool::ped_snapshot().unwrap_or_default().into_iter();
             let peds = peds.filter(|&g| world::model_of(m, g).is_some_and(|model| models.contains(&model)));
             for _ in shop.late(peds.filter_map(|g| Some((g, crate::outfit::made_from(g)?)))) {
                 m.log("people: someone made to measure came after they were given up: taken away");
             }
         }
-        let there = |ped| world::existence(m, ped);
-        for _ in shop.retire(Instant::now(), there, |ped| _ = world::delete(m, ped, false)) {
-            m.log(&format!(
-                "people: someone made to measure who came late is still there after {MOST_TRIES} tries to take them away; their look stays held while they are"
-            ));
-        }
+        shop.retire_now(m);
         for look in shop.done(Instant::now(), |ped| world::existence(m, ped)) {
             look.release(m);
         }
         let now = shop.counts();
         if std::mem::replace(&mut shop.told, now) != now {
             m.log(&format!("people: {}", shop.held()));
+        }
+    }
+
+    /// [`Shop::retire`] in the game.
+    fn retire_now(&mut self, m: &Mod) {
+        let there = |ped| world::existence(m, ped);
+        for _ in self.retire(Instant::now(), there, |ped| _ = world::delete(m, ped, false)) {
+            m.log(&format!(
+                "people: someone made to measure who came late is still there after {MOST_TRIES} tries to take them away; their look stays held while they are"
+            ));
         }
     }
 
@@ -635,20 +582,20 @@ fn arrived(m: &Mod, model: u64, at: Vector3, before: &HashSet<Guid>) -> Option<G
 /// FasterMP unloading: no turn comes after this. The people have just been sent
 /// away, but that none is left to wear a look isn't known yet, and one asked
 /// for may still come. A look given back under its ped can crash the game, so
-/// all of them are left, as they are, to the FasterMP loaded next. If none is,
-/// they stay: that costs the game some of its room, not more.
+/// all of them are left, as they are, to the FasterMP loaded next, with those
+/// that came late and are still being taken away. If none is, they stay: that
+/// costs the game some of its room, not more.
 pub(crate) fn unload(m: &Mod) {
-    let Some(shop) = shop().take() else { return };
+    let Some(mut shop) = shop().take() else { return };
     for h in &shop.helpers {
         if let HelperState::Here { ped, .. } = h.state {
             world::delete(m, ped, false);
         }
     }
-    // A last try for those that came late; their looks are handed on with them.
-    for r in &shop.retiring {
-        world::delete(m, r.ped, false);
-    }
-    if let Some(text) = write(&shop.looks) {
+    // A try for those that came late whose time has come (never sooner: a
+    // second delete too soon can crash the game); the rest go on after.
+    shop.retire_now(m);
+    if let Some(text) = write(&shop.looks, &shop.retiring) {
         // SAFETY: Windows keeps its own lock on the environment.
         unsafe { std::env::set_var(LEFT, text) };
     }
@@ -661,24 +608,34 @@ pub(crate) fn adopt(m: &Mod) {
     let Ok(text) = std::env::var(LEFT) else { return };
     // SAFETY: as in `unload`. Gone at once: nobody gives a look back twice.
     unsafe { std::env::remove_var(LEFT) };
-    let Some(left) = read(&text) else {
+    let Some((looks, retiring)) = read(&text) else {
         m.log("people: the looks left at the last unload could not be read; they stay with the game");
         return;
     };
-    m.log(&format!("people: {} looks of before the update taken over", left.len()));
-    with_shop(|shop| shop.looks.extend(left));
+    m.log(&format!(
+        "people: {} looks of before the update taken over, and {} people still to take away",
+        looks.len(),
+        retiring.len()
+    ));
+    with_shop(|shop| {
+        shop.looks.extend(looks);
+        shop.retiring.extend(retiring);
+    });
 }
 
 /// What one FasterMP leaves the next in this process. Windows takes 32,767
-/// characters; [`MOST_LOOKS`] keeps it to about half of that.
+/// characters; [`MOST_LOOKS`] keeps it to two thirds of that, with as many
+/// being taken away.
 const LEFT: &str = "SIXM_PEOPLES_LOOKS";
 /// The way it is written: another one is not read.
-const WRITTEN: &str = "3";
+const WRITTEN: &str = "4";
 
 /// A line for each look, in hex: its four words, its key, model and place, how
-/// many are still to come, and the peds that came.
-fn write(looks: &[Look]) -> Option<String> {
-    if looks.is_empty() {
+/// many are still to come, and the peds that came. Then one for each that came
+/// late and is being taken away: `r`, the ped, its tries, and the milliseconds
+/// before it may be asked again.
+fn write(looks: &[Look], retiring: &[Retiring]) -> Option<String> {
+    if looks.is_empty() && retiring.is_empty() {
         return None;
     }
     let mut out = WRITTEN.to_owned();
@@ -690,21 +647,37 @@ fn write(looks: &[Look]) -> Option<String> {
         out.push(';');
         out.push_str(&all.map(|v| format!("{v:x}")).collect::<Vec<_>>().join(" "));
     }
+    let now = Instant::now();
+    for r in retiring {
+        let wait = r.next.saturating_duration_since(now).as_millis();
+        out.push_str(&format!(";r {:x} {:x} {:x} {wait:x}", r.ped.low, r.ped.high, r.tries));
+    }
     Some(out)
 }
 
 /// What [`write`] wrote; none if any of it isn't. The times begin again: when
 /// anyone was last seen isn't known.
-fn read(text: &str) -> Option<Vec<Look>> {
+fn read(text: &str) -> Option<(Vec<Look>, Vec<Retiring>)> {
     let mut lines = text.split(';');
     if lines.next() != Some(WRITTEN) {
         return None;
     }
     let now = Instant::now();
-    lines
+    let hex = |line: &str| -> Option<Vec<u64>> { line.split(' ').map(|w| u64::from_str_radix(w, 16).ok()).collect() };
+    let (retiring, looks): (Vec<&str>, Vec<&str>) = lines.partition(|l| l.starts_with("r "));
+    let retiring = retiring
+        .into_iter()
         .map(|line| {
-            let all: Option<Vec<u64>> = line.split(' ').map(|w| u64::from_str_radix(w, 16).ok()).collect();
-            let all = all?;
+            let &[low, high, tries, wait] = hex(&line[2..])?.as_slice() else { return None };
+            let tries = u32::try_from(tries).ok().filter(|&t| t <= MOST_TRIES)?;
+            let wait = Duration::from_millis(wait);
+            (wait <= world::DeleteLedger::AGAIN_AFTER).then(|| Retiring { ped: Guid { low, high }, tries, next: now + wait })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let looks = looks
+        .into_iter()
+        .map(|line| {
+            let all = hex(line)?;
             let (&[a, b, c, d, key, model, x, y, z, open], peds) = all.split_first_chunk()?;
             let small = |v: u64| u32::try_from(v).ok();
             let (peds, rest) = peds.as_chunks::<2>();
@@ -714,13 +687,12 @@ fn read(text: &str) -> Option<Vec<Look>> {
                 model,
                 at: [small(x)?, small(y)?, small(z)?].map(f32::from_bits),
                 open: small(open)?,
-                request: 0,
-                asked: now,
                 peds: peds.iter().map(|&[low, high]| (Guid { low, high }, now)).collect(),
             })
             .filter(|_| rest.is_empty())
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    Some((looks, retiring))
 }
 
 #[cfg(test)]
@@ -752,8 +724,6 @@ mod tests {
             model: 5,
             at: [0.0, 0.0, 30.0],
             open: 1,
-            request: 0,
-            asked: Instant::now(),
             peds: vec![],
         }
     }
@@ -885,38 +855,55 @@ mod tests {
     }
 
     #[test]
-    fn with_no_room_left_the_look_waiting_longest_goes_back_but_only_then() {
-        let start = Instant::now();
-        let waiting = |n: u32, request: u64, secs: u64| Look {
-            request,
-            asked: start + Duration::from_secs(secs),
-            at: [n as f32 * 10.0, 0.0, 30.0],
-            ..look(n)
-        };
+    fn with_no_room_left_a_look_still_awaited_is_never_given_back_and_new_ones_are_refused() {
         // Spread over the world: no spot is full, the game is.
-        let mut shop = Shop { looks: (1..=MOST_LOOKS as u32).map(|n| waiting(n, n.into(), n.into())).collect(), ..Shop::default() };
-        let late = start + GIVE_UP * 10;
-        assert!(shop.full([-50.0, 0.0, 30.0]).is_some());
-        assert!(shop.make_room(late).is_none(), "nobody asked for after them came yet");
-        // The ped of request 5 came: the game went on making people after
-        // the first four were asked for.
-        shop.served = 5;
-        assert!(shop.make_room(start + GIVE_UP).is_none(), "not waited long enough");
-        shop.looks[0].peds.push((ped(9), start));
-        shop.asking = Some([2, 9]);
-        // 1 has someone there, 2 is in flight: 3 goes, the oldest left.
-        assert_eq!(shop.make_room(late).map(|l| l.name[0]), Some(3));
-        assert_eq!(shop.full([-50.0, 0.0, 30.0]), None);
-        assert!(shop.make_room(late).is_none(), "only while there is no room");
-        shop.looks.push(waiting(500, 500, 0));
-        assert_eq!(shop.make_room(late).map(|l| l.name[0]), Some(4));
-        shop.looks.push(waiting(501, 501, 0));
-        assert!(shop.make_room(late).is_none(), "5 and after: nobody asked for later came");
-        assert_eq!(shop.gone, [([3, 9], 5, 1), ([4, 9], 5, 1)]);
-        // If its ped comes after all, it is known and taken away, once.
-        assert_eq!(shop.late([(ped(4), [4, 9])].into_iter()), [ped(4)]);
-        assert!(shop.late([(ped(4), [4, 9]), (ped(5), [4, 9])].into_iter()).is_empty(), "one was asked for in it");
-        assert_eq!(shop.retiring.len(), 1);
+        let spread = |n: u32| Look { at: [n as f32 * 10.0, 0.0, 30.0], ..look(n) };
+        let mut shop = Shop { looks: (1..=MOST_LOOKS as u32).map(spread).collect(), ..Shop::default() };
+        let elsewhere = [-50.0, 0.0, 30.0];
+        assert!(shop.full(elsewhere).is_some_and(|why| why.contains("no other is made")));
+        // However long they wait, none goes back while its ped may come.
+        let much_later = Instant::now() + Duration::from_secs(100_000);
+        assert!(shop.done(much_later, |_| Some(false)).is_empty());
+        assert!(shop.full(elsewhere).is_some());
+        // Room comes back only once a request is accounted for: its ped came
+        // and is gone.
+        assert_eq!(shop.late([(ped(1), [3, 9])].into_iter()), [ped(1)]);
+        let now = Instant::now();
+        assert!(shop.retire(now, |_| Some(false), |_| ()).is_empty());
+        assert!(shop.done(now, |_| Some(false)).is_empty());
+        assert_eq!(shop.done(now + LOOK_KEPT * 2, |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [3]);
+        assert_eq!(shop.full(elsewhere), None);
+    }
+
+    #[test]
+    fn those_being_taken_away_are_handed_on_with_their_tries_and_wait() {
+        let wait = world::DeleteLedger::AGAIN_AFTER;
+        let mut shop = given_up(1);
+        shop.late([(ped(1), [1, 9])].into_iter());
+        let start = Instant::now();
+        let mut asked = 0;
+        for i in 0..2 {
+            shop.retire(start + wait * i, |_| Some(true), |_| asked += 1);
+        }
+        assert_eq!((asked, shop.retiring[0].tries), (2, 2));
+        // Unloaded right after the second try: the next FasterMP waits out
+        // the rest of the game's wait, then goes on with the tries left.
+        shop.retiring[0].next = Instant::now() + wait;
+        let (looks, retiring) = read(&write(&shop.looks, &shop.retiring).unwrap()).unwrap();
+        assert_eq!((looks.len(), looks[0].peds[0].0), (1, ped(1)));
+        assert_eq!((retiring[0].ped, retiring[0].tries), (ped(1), 2));
+        let mut next = Shop { looks, retiring, ..Shop::default() };
+        let now = Instant::now();
+        next.retire(now, |_| Some(true), |_| asked += 1);
+        assert_eq!(asked, 2, "not asked again within the game's wait");
+        let mut stuck = Vec::new();
+        for i in 1..=MOST_TRIES {
+            stuck.extend(next.retire(now + wait * i, |_| Some(true), |_| asked += 1));
+        }
+        assert_eq!((asked, stuck), (MOST_TRIES, vec![ped(1)]), "the tries count across the update");
+        // Its look is held for as long as it is there, after the update too.
+        assert!(next.done(now + wait * 20, |_| Some(true)).is_empty());
+        assert_eq!(next.done(now + wait * 30, |_| Some(false)).len(), 1);
     }
 
     #[test]
@@ -946,15 +933,12 @@ mod tests {
             // One of these is still on its way.
             Look { open: 2, peds: vec![(ped(13), now)], key: u64::MAX, ..look(2) },
         ];
-        let mut next = Shop { looks: read(&write(&left).unwrap()).unwrap(), ..Shop::default() };
-        for (l, was) in next.looks.iter_mut().zip(&left) {
-            l.asked = was.asked;
-            l.peds.iter_mut().for_each(|p| p.1 = now);
-        }
+        let mut next = Shop { looks: read(&write(&left, &[]).unwrap()).unwrap().0, ..Shop::default() };
+        next.looks.iter_mut().flat_map(|l| &mut l.peds).for_each(|p| p.1 = now);
         assert_eq!(next.looks, left);
         // It comes: known as before, and the same is handed on again.
         assert_eq!(next.late([(ped(14), [2, 9])].into_iter()), [ped(14)]);
-        let last = read(&write(&next.looks).unwrap()).unwrap();
+        let last = read(&write(&next.looks, &[]).unwrap()).unwrap().0;
         assert_eq!((last[1].open, last[1].peds.len()), (1, 2));
     }
 
@@ -968,22 +952,31 @@ mod tests {
                 model: u64::MAX,
                 at: [f32::from_bits(u32::MAX); 3],
                 open: u32::MAX,
-                request: 0,
-                asked: Instant::now(),
                 peds: vec![(Guid { low: u64::MAX, high: u64::MAX }, Instant::now())],
             })
             .collect();
-        let text = write(&all).unwrap();
-        assert!(text.len() < 32_767 / 2 + 2_000, "{}", text.len());
-        assert_eq!(read(&text).unwrap().len(), MOST_LOOKS);
+        let retiring: Vec<Retiring> = (0..MOST_LOOKS)
+            .map(|_| Retiring {
+                ped: Guid { low: u64::MAX, high: u64::MAX },
+                tries: MOST_TRIES,
+                next: Instant::now() + world::DeleteLedger::AGAIN_AFTER,
+            })
+            .collect();
+        let text = write(&all, &retiring).unwrap();
+        // Windows takes 32,767 characters.
+        assert!(text.len() < 32_767 * 3 / 4, "{}", text.len());
+        let (looks, retiring) = read(&text).unwrap();
+        assert_eq!((looks.len(), retiring.len()), (MOST_LOOKS, MOST_LOOKS));
     }
 
     #[test]
     fn what_was_left_is_read_whole_or_not_at_all() {
-        assert_eq!(write(&[]), None, "nothing to hand on: what is there stays");
-        let good = "3;1 1 1 3 7 5 0 0 0 1 b c";
-        assert_eq!(read(good).unwrap()[0].peds[0].0, Guid { low: 11, high: 12 });
-        for bad in ["", "0", "2;1 1 1 3 7 5 0 0 0 1", "3;", "3;1 1 1 3", "3;1 1 1 3 7 5 0 0 0", "3;1 1 1 3 7 5 0 0 0 1 b", "3;1 1 1 4 7 5 0 0 0 1", "3;0 1 1 3 7 5 0 0 0 1", "3;1 1 1 3 7 5 0 0 100000000 1", "3;1 1 1 3 7 5 0 0 0 1;x"] {
+        assert_eq!(write(&[], &[]), None, "nothing to hand on: what is there stays");
+        let good = "4;1 1 1 3 7 5 0 0 0 1 b c;r b c 2 2710";
+        let (looks, retiring) = read(good).unwrap();
+        assert_eq!(looks[0].peds[0].0, Guid { low: 11, high: 12 });
+        assert_eq!((retiring[0].ped, retiring[0].tries), (Guid { low: 11, high: 12 }, 2));
+        for bad in ["", "0", "3;1 1 1 3 7 5 0 0 0 1", "4;", "4;1 1 1 3", "4;1 1 1 3 7 5 0 0 0", "4;1 1 1 3 7 5 0 0 0 1 b", "4;1 1 1 4 7 5 0 0 0 1", "4;0 1 1 3 7 5 0 0 0 1", "4;1 1 1 3 7 5 0 0 100000000 1", "4;1 1 1 3 7 5 0 0 0 1;x", "4;1 1 1 3 7 5 0 0 0 1;r b c 2", "4;1 1 1 3 7 5 0 0 0 1;r b c 6 0", "4;1 1 1 3 7 5 0 0 0 1;r b c 2 2711", "4;1 1 1 3 7 5 0 0 0 1;r b c 2 x"] {
             assert!(read(bad).is_none(), "{bad:?}");
         }
     }
