@@ -644,24 +644,46 @@ impl Shop {
     }
 }
 
-/// The game's people of `models` made from a look made to measure, with the
-/// name of that look, and whether all was read: the game's list, the model of
-/// each ped in it, and the look of each of those models. One not read could
-/// be wearing any of our looks, so a scan with one is no proof that nobody
-/// does ([`Shop::settle`]).
+/// The model of a look whose model wasn't written (what a version 1 FasterMP
+/// left of a ped given up on, [`read`]): its ped is looked for among all the
+/// game's people, whatever their model ([`scan`]).
+const ANY_MODEL: u64 = 0;
+
+/// [`scan`] of the game's people.
 fn wearers(m: &Mod, models: &HashSet<u64>) -> (Vec<(Guid, [u32; 2])>, bool) {
-    let Some(peds) = crate::pool::ped_snapshot() else { return (Vec::new(), false) };
+    scan(crate::pool::ped_snapshot(), models, |g| world::model_of(m, g), crate::outfit::made_from)
+}
+
+/// Of `peds` (the game's list), those of `models` made from a look made to
+/// measure, with the name of that look, and whether all was read: the list,
+/// the model of each ped in it, and the look of each of those models. With
+/// [`ANY_MODEL`] in `models`, every ped's look is read, whatever its model.
+/// One not read could be wearing any of our looks, so a scan with one is no
+/// proof that nobody does ([`Shop::settle`]).
+fn scan(
+    peds: Option<Vec<Guid>>,
+    models: &HashSet<u64>,
+    model_of: impl Fn(Guid) -> Option<u64>,
+    made_from: impl Fn(Guid) -> Option<Option<[u32; 2]>>,
+) -> (Vec<(Guid, [u32; 2])>, bool) {
+    let Some(peds) = peds else { return (Vec::new(), false) };
+    let any = models.contains(&ANY_MODEL);
     let mut found = Vec::new();
     let mut whole = true;
     for g in peds {
-        match world::model_of(m, g) {
-            Some(model) if !models.contains(&model) => {}
-            Some(_) => match crate::outfit::made_from(g) {
+        let of_ours = any || match model_of(g) {
+            Some(model) => models.contains(&model),
+            None => {
+                whole = false;
+                false
+            }
+        };
+        if of_ours {
+            match made_from(g) {
                 Some(Some(name)) => found.push((g, name)),
                 Some(None) => {}
                 None => whole = false,
-            },
-            None => whole = false,
+            }
         }
     }
     (found, whole)
@@ -851,8 +873,8 @@ fn write(looks: &[Look], retiring: &[Retiring]) -> Option<String> {
 ///   before, for one in flight. Each becomes a look of the same name, with
 ///   that ped in it, or one still to come. What they didn't write is not
 ///   known: the key is none (nobody asks for it again), and a place not
-///   written is no spot. A look with its model not written holds its room
-///   until FasterMP is closed, as a ped of it can't be looked for.
+///   written is no spot. A look waiting for a ped with its model not written
+///   has [`ANY_MODEL`]: that ped is looked for among all the game's people.
 fn read(text: &str) -> Option<(Vec<Look>, Vec<Retiring>)> {
     let mut lines = text.split(';');
     match lines.next()? {
@@ -912,7 +934,7 @@ fn read_before_3<'a>(version: &str, lines: impl Iterator<Item = &'a str>) -> Opt
             };
             let out = match words.next()? {
                 "w" => look(0, [f32::NAN; 3], 0, vec![(Guid { low: hex(words.next())?, high: hex(words.next())? }, now)]),
-                "n" if version == "1" => look(0, [f32::NAN; 3], 1, Vec::new()),
+                "n" if version == "1" => look(ANY_MODEL, [f32::NAN; 3], 1, Vec::new()),
                 kind @ ("n" | "a") => {
                     let (model, at) = place(&mut words)?;
                     if kind == "a" {
@@ -1398,6 +1420,48 @@ mod tests {
         for bad in ["1;1 1 1 3 n 5 0 0 0", "2;1 1 1 3 n", "2;1 1 1 3 w b", "2;1 1 1 3 a 5 0 0 0 d", "2;1 1 1 3 x", "2;0 1 1 3 w b c"] {
             assert!(read(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_look_of_version_1_with_no_model_is_looked_for_on_every_ped() {
+        // Version 1 left a look given up on with no model.
+        let (taken, kept) = take_over("1;2 2 1 3 n");
+        assert!(kept.is_none());
+        let mut shop = Shop::default();
+        shop.looks.extend(taken.into_iter().flat_map(|(_, looks, _)| looks));
+        assert_eq!((shop.looks[0].model, shop.looks[0].open), (ANY_MODEL, 1));
+        let models: HashSet<u64> = shop.looks.iter().filter(|l| l.open > 0).map(|l| l.model).collect();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        shop.settle(at(0), Some(0), true);
+        // A ped of some model wearing it: its look is read whatever its
+        // model, so it is found, taken away, and the look held.
+        let wearing = |g: Guid| Some(Some(if g == ped(1) { [2, 1] } else { [8, 8] }));
+        let (found, whole) = scan(Some(vec![ped(1), ped(2)]), &models, |g| Some(g.low * 1000), wearing);
+        assert!(whole);
+        assert_eq!(shop.late(found.into_iter()), [ped(1)]);
+        assert_eq!(shop.settle(at(20), Some(0), whole), 0);
+        assert!(shop.done(at(20), |_| Some(true)).is_empty());
+        // Another such look: a ped whose look can't be read, or whose model
+        // can't, makes the scan not whole, and the look stays.
+        let (taken, _) = take_over("1;3 3 1 3 n");
+        let mut shop = Shop { looks: taken.into_iter().flat_map(|(_, looks, _)| looks).collect(), ..Shop::default() };
+        shop.settle(at(0), Some(0), true);
+        let (found, whole) = scan(Some(vec![ped(1)]), &models, |_| Some(77), |_| None);
+        assert!(found.is_empty() && !whole);
+        assert_eq!(shop.settle(at(20), Some(0), whole), 0);
+        assert!(shop.done(at(20), |_| Some(false)).is_empty());
+        assert!(!scan(None, &models, |_| Some(77), |_| Some(None)).1, "no list read");
+        // Every ped read, of any model, none wearing it: given back.
+        let (found, whole) = scan(Some(vec![ped(1), ped(2)]), &models, |_| None, |_| Some(None));
+        assert!(found.is_empty() && whole, "with no model known, a ped's model isn't needed");
+        assert_eq!(shop.settle(at(21), Some(0), whole), 1);
+        assert_eq!(shop.done(at(21), |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [3]);
+        // With models known, a ped of another model isn't read, but one
+        // whose model can't be read makes the scan not whole.
+        let five = HashSet::from([5]);
+        assert_eq!(scan(Some(vec![ped(1)]), &five, |_| Some(6), |_| None), (Vec::new(), true));
+        assert_eq!(scan(Some(vec![ped(1)]), &five, |_| None, |_| Some(None)), (Vec::new(), false));
     }
 
     #[test]
