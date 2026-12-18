@@ -669,7 +669,7 @@ fn scripts_props(m: &Mod, me: Guid, bones: &mut Vec<((Guid, u16), Option<u16>)>,
                 // Each body's own skeleton says where the tag is; asked once
                 // it answers.
                 let Some(b) = tag_bone(m, ped, h.tag) else { continue };
-                crate::stats::event(format!("ev=attach_bone tag={} index={}", h.tag, b.map_or(-1, i32::from)));
+                m.log(&format!("held: props: bone tag {} is index {}", h.tag, b.map_or(-1, i32::from)));
                 if bones.len() >= KEPT_BONES { bones.clear(); }
                 bones.push(((ped, h.tag), b));
                 b

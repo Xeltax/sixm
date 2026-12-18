@@ -33,11 +33,11 @@ pub const FURTHEST: f32 = 0.5;
 pub const MOST_TURN: f32 = 180.;
 
 /// Short names for the bones scripts use most, and the skeleton bone each is.
-pub const BONES: [(&str, &str); 7] = [
+pub const BONES: [(&str, &str); 6] = [
     ("right_hand", "SKEL_R_Hand"),
     ("left_hand", "SKEL_L_Hand"),
     ("head", "SKEL_Head"),
-    ("spine", "SKEL_Spine3"),
+
     ("pelvis", "SKEL_Pelvis"),
     ("right_foot", "SKEL_R_Foot"),
     ("left_foot", "SKEL_L_Foot"),
