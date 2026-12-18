@@ -8,18 +8,24 @@
 //!   that model are asked for ([`Helper`]).
 //! - The game reads a look again after its ped is made, and has room for some
 //!   125 of them: each is given back once its ped is gone.
-//! - Nothing we can read tells whether a ped asked for is still to come. But a
-//!   ped says which look it was made from ([`crate::outfit::made_from`]), and
-//!   no two looks there are have the same name: so it is known for certain
-//!   whose a ped is, however late it comes and wherever it stands. A look is
-//!   given back when every ped asked for in it has come and is gone.
-//! - Until then it is kept, and the same person asked for again is made from
-//!   it ([`Shop::again`]): trying again takes no more of the game's room.
-//!   A look whose ped may still come is never given back, as nothing says
-//!   it won't: such looks are bounded instead, [`MOST_OPEN_HERE`] on a spot,
-//!   [`MOST_GIVEN_UP`] for those whose ped never came (so they can never take
-//!   the room of people who are here), and [`MOST_LOOKS`] in all; past that
-//!   new ones are refused.
+//! - CREATE_PED makes nobody at once: it puts a request in the game's line,
+//!   and the ped comes a frame or more later. The box it gives back reads the
+//!   same while the request waits and once the ped is made. But a ped says
+//!   which look it was made from ([`crate::outfit::made_from`]), and no two
+//!   looks there are have the same name: so it is known for certain whose a
+//!   ped is, however late it comes and wherever it stands. And the game counts
+//!   the requests in its line ([`crate::pool::people_line`]): once it has
+//!   none, ours was answered, so a look nobody wears by [`LOOK_KEPT`] after
+//!   that had its request answered with nobody ([`Shop::settle`]).
+//! - A look is given back when every ped asked for in it has come and is
+//!   gone, or was answered with nobody. Until then it is kept, and the same
+//!   person asked for again is made from it ([`Shop::again`]): trying again
+//!   takes no more of the game's room. Looks still waiting are bounded too,
+//!   [`MOST_OPEN_HERE`] on a spot, [`MOST_GIVEN_UP`] for those whose ped
+//!   never came (so they can never take the room of people who are here), and
+//!   [`MOST_LOOKS`] in all; past that new ones are refused. With the game's
+//!   line read, those bounds are not reached: they hold for a build where it
+//!   can't be read.
 //! - One that comes late is taken away, again and again if need be, and its
 //!   look is held until the game says it is gone ([`Shop::retire`]).
 //! - That holds over an update too: FasterMP unloads without knowing that its
@@ -62,16 +68,20 @@ const LOOK_KEPT: Duration = Duration::from_secs(10);
 const MOST_LOOKS: usize = 120;
 /// The most looks whose ped was asked for and never came (given up on, or
 /// came late and not gone yet), all spots together. Such a look holds one of
-/// the game's room for nobody here, and is never given back while its ped may
-/// still come, so these alone are bounded, well under [`MOST_LOOKS`]: the rest
-/// stays for people who are here. With 16, 104 are left: room for all 64 people
-/// the game can have placed at once (`race_organizers::MOST`), the one in
-/// flight, and 39 looks kept [`LOOK_KEPT`] after their people went. In the
-/// game no request has been lost yet (every ped came within 0.3 s, at most 11
-/// looks held at once), so 16 is not reached in use: it is the bound for a
-/// game that loses requests. Past it, a new person with `pieces` who would
-/// need another look is `failed` (the log says why) until one of these comes
-/// or is gone; one asked for again in a look still waiting is made from it.
+/// the game's room for nobody here until the game's line says its request was
+/// answered ([`Shop::settle`]), so these are bounded, well under
+/// [`MOST_LOOKS`]: the rest stays for people who are here. With 16, 104 are
+/// left: room for all 64 people the game can have placed at once
+/// (`race_organizers::MOST`), the one in flight, and 39 looks kept
+/// [`LOOK_KEPT`] after their people went. With the line read, a request given
+/// up on is settled [`LOOK_KEPT`] after the line is empty, and only one is
+/// given up on at a time, after a wait: so about 10 are held at most even if
+/// every request is lost, one a second
+/// (`a_lost_request_is_settled_so_the_bound_is_never_reached`). 16 is reached
+/// only where the line can't be read and requests are lost. Past it, a new
+/// person with `pieces` who would need another look is `failed` (the log says
+/// why) until one of these comes or is gone; one asked for again in a look
+/// still waiting is made from it.
 const MOST_GIVEN_UP: usize = 16;
 const _: () = assert!(MOST_LOOKS - MOST_GIVEN_UP > crate::race_organizers::MOST + 1);
 /// The most looks kept for one spot whose ped never came, and how near two
@@ -135,6 +145,9 @@ struct Look {
     open: u32,
     /// Those that came, and when each was last seen.
     peds: Vec<(Guid, Instant)>,
+    /// When the game's line was first seen empty since it was last asked for
+    /// ([`Shop::settle`]).
+    drained: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -258,6 +271,7 @@ impl Shop {
         let look = &mut self.looks[i];
         look.at = at;
         look.open += 1;
+        look.drained = None;
         Some((request, name))
     }
 
@@ -324,7 +338,7 @@ impl Shop {
             Ok(look) => {
                 let name = look.name;
                 let request = shop.ask(name);
-                shop.looks.push(Look { made: look, key, model, at: place, open: 1, peds: Vec::new() });
+                shop.looks.push(Look { made: look, key, model, at: place, open: 1, peds: Vec::new(), drained: None });
                 return Step::Ready(request, name);
             }
             Err(made::NotMade::Unknown(_)) if since.elapsed() < CATALOGUE_WAIT => {
@@ -463,6 +477,31 @@ impl Shop {
         self.looks = kept;
         Vec::into_iter(over).map(|l: Look| l.made).collect()
     }
+
+    /// Looks whose requests the game has answered with nobody: given up on
+    /// (not the one in flight), and nobody has come in them for [`LOOK_KEPT`]
+    /// since the game's line (`line`, the requests in it) was first seen empty
+    /// after they were last asked for. A request leaves the line when it is
+    /// answered, so none of theirs is left to come. A ped that comes meanwhile
+    /// is known by [`Shop::late`] first, and its look held as ever. Their
+    /// requests are closed and the number of looks so settled given: the
+    /// looks go back in [`Shop::done`] once no ped is in them. A line that
+    /// can't be read settles nothing.
+    fn settle(&mut self, now: Instant, line: Option<u32>) -> usize {
+        let asking = self.asking;
+        let mut settled = 0;
+        for l in self.looks.iter_mut().filter(|l| l.open > 0 && asking.is_none_or(|n| !l.named(n))) {
+            match l.drained {
+                None if line == Some(0) => l.drained = Some(now),
+                Some(t) if now.saturating_duration_since(t) >= LOOK_KEPT => {
+                    (l.open, l.drained) = (0, None);
+                    settled += 1;
+                }
+                _ => {}
+            }
+        }
+        settled
+    }
 }
 
 impl Look {
@@ -556,13 +595,21 @@ impl Shop {
                 m.log("people: someone made to measure came after they were given up: taken away");
             }
         }
+        let line = crate::pool::people_line();
+        let settled = shop.settle(Instant::now(), line);
+        if settled > 0 {
+            m.log(&format!(
+                "people: {settled} asked for in looks made to measure were answered with nobody (the game's line is empty and nobody came in them): their looks go back"
+            ));
+        }
         shop.retire_now(m);
         for look in shop.done(Instant::now(), |ped| world::existence(m, ped)) {
             look.release(m);
         }
         let now = shop.counts();
         if std::mem::replace(&mut shop.told, now) != now {
-            m.log(&format!("people: {}", shop.held()));
+            let line = line.map_or_else(|| "unread".to_owned(), |n| n.to_string());
+            m.log(&format!("people: {}; requests in the game's line: {line}", shop.held()));
         }
     }
 
@@ -628,24 +675,56 @@ pub(crate) fn unload(m: &Mod) {
     // A try for those that came late whose time has come (never sooner: a
     // second delete too soon can crash the game); the rest go on after.
     shop.retire_now(m);
-    let Some(text) = write(&shop.looks, &shop.retiring) else { return };
-    let kept = std::env::var(LEFT).ok();
-    let (text, dropped) = hand_on(kept.as_deref(), text);
-    if dropped {
-        m.log("people: what an earlier FasterMP left, which this one could not read, is dropped: there is no room for it beside this one's looks");
-    }
-    // SAFETY: Windows keeps its own lock on the environment.
-    unsafe { std::env::set_var(LEFT, text) };
+    let Some(ours) = write(&shop.looks, &shop.retiring) else { return };
+    let kept = left();
+    set_left(&hand_on(kept.as_deref(), &ours));
 }
 
-/// What is left at unload: `ours`, after what an earlier FasterMP left that
-/// this one could not read (`kept`), one per line, unless both together are
-/// too long; then ours alone, and whether `kept` was dropped.
-fn hand_on(kept: Option<&str>, ours: String) -> (String, bool) {
-    match kept {
-        Some(kept) if kept.len() + 1 + ours.len() <= MOST_LEFT => (format!("{kept}\n{ours}"), false),
-        Some(_) => (ours, true),
-        None => (ours, false),
+/// What is left at unload: what an earlier FasterMP left that this one could
+/// not read (`kept`), then `ours`, one record a line, spread over as many
+/// variables as they need ([`pack`]): nothing is dropped.
+fn hand_on(kept: Option<&str>, ours: &str) -> Vec<String> {
+    pack(kept.into_iter().flat_map(str::lines).chain([ours]))
+}
+
+/// Records, one a line, in as few parts as hold them: each no longer than
+/// [`MOST_LEFT`], but for a record longer than that alone, which goes whole
+/// in its own (it was read from one variable, so it fits in one). A record is
+/// never cut.
+fn pack<'a>(records: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for record in records {
+        match parts.last_mut() {
+            Some(part) if part.len() + 1 + record.len() <= MOST_LEFT => {
+                part.push('\n');
+                part.push_str(record);
+            }
+            _ => parts.push(record.to_owned()),
+        }
+    }
+    parts
+}
+
+/// The name of the variable of each part: [`LEFT`], then `LEFT_2` and on.
+fn left_name(i: usize) -> String {
+    if i == 0 { LEFT.to_owned() } else { format!("{LEFT}_{}", i + 1) }
+}
+
+/// All that was left, the parts one after the other, one record a line.
+fn left() -> Option<String> {
+    let parts: Vec<String> = (0..).map_while(|i| std::env::var(left_name(i)).ok()).collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// Leaves `parts`, and no other part after them.
+fn set_left(parts: &[String]) {
+    for (i, part) in parts.iter().enumerate() {
+        // SAFETY: Windows keeps its own lock on the environment.
+        unsafe { std::env::set_var(left_name(i), part) };
+    }
+    for name in (parts.len()..).map(left_name).take_while(|n| std::env::var_os(n).is_some()) {
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(name) };
     }
 }
 
@@ -653,14 +732,11 @@ fn hand_on(kept: Option<&str>, ours: String) -> (String, bool) {
 /// is asked for. Those it asked for and that come now are taken away, and the
 /// looks go back as ever ([`tick`]).
 pub(crate) fn adopt(m: &Mod) {
-    let Ok(text) = std::env::var(LEFT) else { return };
+    let Some(text) = left() else { return };
     let (taken, kept) = take_over(&text);
-    // SAFETY: as in `unload`. What is taken over is gone from there at once,
-    // so nobody gives a look back twice; what could not be read stays.
-    match &kept {
-        None => unsafe { std::env::remove_var(LEFT) },
-        Some(kept) => unsafe { std::env::set_var(LEFT, kept) },
-    }
+    // What is taken over is gone from there at once, so nobody gives a look
+    // back twice; what could not be read stays.
+    set_left(&kept.as_deref().map(|k| pack(k.lines())).unwrap_or_default());
     for (version, looks, retiring) in &taken {
         m.log(&format!(
             "people: {} looks of before the update taken over (written as version {version}), and {} people still to take away",
@@ -702,8 +778,9 @@ fn take_over(text: &str) -> (Vec<Taken<'_>>, Option<String>) {
 }
 
 /// What one FasterMP leaves the next in this process. Windows takes 32,767
-/// characters; [`MOST_LOOKS`] keeps it to two thirds of that, with as many
-/// being taken away.
+/// characters in a variable; [`MOST_LOOKS`] keeps one record to two thirds of
+/// that, with as many being taken away. Records that don't fit in one
+/// together are left in more ([`pack`]).
 const LEFT: &str = "SIXM_PEOPLES_LOOKS";
 const MOST_LEFT: usize = 32_000;
 /// The way it is written. Those before are read too ([`read`]).
@@ -781,6 +858,7 @@ fn read(text: &str) -> Option<(Vec<Look>, Vec<Retiring>)> {
                 at: [small(x)?, small(y)?, small(z)?].map(f32::from_bits),
                 open: small(open)?,
                 peds: peds.iter().map(|&[low, high]| (Guid { low, high }, now)).collect(),
+                drained: None,
             })
             .filter(|_| rest.is_empty())
         })
@@ -797,7 +875,7 @@ fn read_before_3<'a>(version: &str, lines: impl Iterator<Item = &'a str>) -> Opt
         .map(|line| {
             let mut words = line.split(' ');
             let made = Made::from_words([small(words.next())?, small(words.next())?, small(words.next())?, small(words.next())?])?;
-            let look = |model, at, open, peds| Look { made, key: 0, model, at, open, peds };
+            let look = |model, at, open, peds| Look { made, key: 0, model, at, open, peds, drained: None };
             let place = |words: &mut std::str::Split<'a, char>| -> Option<(u64, [f32; 3])> {
                 let model = hex(words.next())?;
                 let at = [small(words.next())?, small(words.next())?, small(words.next())?];
@@ -854,6 +932,7 @@ mod tests {
             at: [0.0, 0.0, 30.0],
             open: 1,
             peds: vec![],
+            drained: None,
         }
     }
 
@@ -1025,6 +1104,67 @@ mod tests {
         assert_eq!(shop.full(elsewhere), None);
     }
 
+    #[test]
+    fn a_request_is_settled_only_once_the_game_has_answered_it_and_nobody_came() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        // A line still holding requests, or one that can't be read, says
+        // nothing: the look waits as before.
+        let mut shop = given_up(1);
+        for s in 0..100 {
+            assert_eq!(shop.settle(at(s), Some(1)) + shop.settle(at(s), None), 0);
+        }
+        assert_eq!(shop.looks[0].open, 1);
+        // Empty: answered. Not given back before LOOK_KEPT, in case its ped
+        // is on its way into the game's list of people.
+        assert_eq!(shop.settle(at(100), Some(0)), 0);
+        assert_eq!(shop.settle(at(105), Some(3)), 0, "others asked for since are not ours");
+        assert!(shop.done(at(105), |_| Some(false)).is_empty());
+        assert_eq!(shop.settle(at(110), Some(3)), 1);
+        assert_eq!(shop.done(at(110), |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [1]);
+        assert_eq!(shop.given_up(), 0);
+        // Its ped comes meanwhile: known first, taken away, and its look held.
+        let mut shop = given_up(2);
+        shop.settle(at(0), Some(0));
+        assert_eq!(shop.late([(ped(1), [2, 9])].into_iter()), [ped(1)]);
+        assert_eq!(shop.settle(at(20), Some(0)), 0);
+        assert!(shop.done(at(20), |_| Some(true)).is_empty());
+        // Asked for again: that request is waited for anew.
+        let mut shop = given_up(3);
+        shop.settle(at(0), Some(0));
+        shop.again(5, 7, [0.0; 3]).unwrap();
+        assert_eq!(shop.settle(at(20), Some(0)), 0, "in flight");
+        shop.asking = None;
+        assert_eq!(shop.settle(at(20), Some(1)), 0, "the line had not been seen empty since");
+        assert_eq!(shop.settle(at(21), Some(0)), 0);
+        assert_eq!(shop.settle(at(31), Some(0)), 1);
+        assert_eq!((shop.looks[0].open, shop.done(at(31), |_| Some(false)).len()), (0, 1));
+    }
+
+    #[test]
+    fn a_lost_request_is_settled_so_the_bound_is_never_reached() {
+        // Worse than can be: every request lost, a new one given up on every
+        // second (one is asked for at a time, and given up on after 6 s),
+        // each on a spot of its own, the game's line empty between.
+        let start = Instant::now();
+        let mut shop = Shop::default();
+        let mut most = 0;
+        for s in 0..1000u32 {
+            let now = start + Duration::from_secs(u64::from(s));
+            let place = [s as f32 * 10.0, 0.0, 30.0];
+            assert_eq!(shop.full(place), None, "refused at {s} s");
+            let request = shop.ask([s + 1, 9, 3]);
+            shop.looks.push(Look { at: place, ..look(s + 1) });
+            not_found_in(&mut shop, request);
+            // Then the turn of the game: the line is empty.
+            shop.settle(now, Some(0));
+            shop.done(now, |_| Some(false));
+            most = most.max(shop.given_up());
+        }
+        assert!(most < MOST_GIVEN_UP, "{most}");
+        assert_eq!((most, shop.looks.len()), (LOOK_KEPT.as_secs() as usize, LOOK_KEPT.as_secs() as usize));
+    }
+
     /// [`not_found`] on this shop.
     fn not_found_in(shop: &mut Shop, request: u64) {
         assert!(shop.asked(request).is_some());
@@ -1119,6 +1259,7 @@ mod tests {
                 at: [f32::from_bits(u32::MAX); 3],
                 open: u32::MAX,
                 peds: vec![(Guid { low: u64::MAX, high: u64::MAX }, Instant::now())],
+                drained: None,
             })
             .collect();
         let retiring: Vec<Retiring> = (0..MOST_LOOKS)
@@ -1201,12 +1342,43 @@ mod tests {
         assert_eq!((taken.len(), taken[0].1.len()), (1, 1));
         assert_eq!(kept.as_deref(), Some("9;x\n4;broken"));
         // At unload it is left again, before this one's looks.
-        let (text, dropped) = hand_on(kept.as_deref(), ours.clone());
-        assert_eq!((text, dropped), (format!("9;x\n4;broken\n{ours}"), false));
-        assert_eq!(hand_on(None, ours.clone()), (ours.clone(), false));
-        // Only if both don't fit is it dropped (and the log says so): ours
-        // can be read.
+        assert_eq!(hand_on(kept.as_deref(), &ours), [format!("9;x\n4;broken\n{ours}")]);
+        assert_eq!(hand_on(None, &ours), [ours.clone()]);
+    }
+
+    #[test]
+    fn what_was_left_unread_is_kept_however_long_it_is() {
+        let ours = write(&[look(1)], &[]).unwrap();
+        // Too long to go beside ours, and even longer than one part: kept
+        // whole, in a part of its own, ours in the next.
         let long = "9;".to_owned() + &"x".repeat(MOST_LEFT);
-        assert_eq!(hand_on(Some(&long), ours.clone()), (ours, true));
+        let parts = hand_on(Some(&format!("9;a\n{long}\n9;b")), &ours);
+        assert_eq!(parts, ["9;a".to_owned(), long.clone(), format!("9;b\n{ours}")]);
+        // Read back part after part: ours is taken, all the rest kept as it was.
+        let all = parts.join("\n");
+        let (taken, kept) = take_over(&all);
+        assert_eq!((taken.len(), taken[0].1.len()), (1, 1));
+        assert_eq!(kept, Some(format!("9;a\n{long}\n9;b")));
+        // As many full records as come: none is cut or dropped.
+        let full = write(&(1..=MOST_LOOKS as u32).map(look).collect::<Vec<_>>(), &[]).unwrap();
+        let records: Vec<String> = (0..10).map(|i| format!("9;{i}{}", &full[1..])).collect();
+        let parts = pack(records.iter().map(String::as_str));
+        assert!(parts.len() > 1 && parts.iter().all(|p| p.len() <= MOST_LEFT));
+        assert_eq!(parts.join("\n"), records.join("\n"));
+    }
+
+    #[test]
+    fn what_was_left_goes_over_as_many_variables_as_it_needs_and_no_more() {
+        assert_eq!((left_name(0), left_name(1), left_name(2)), (LEFT.to_owned(), format!("{LEFT}_2"), format!("{LEFT}_3")));
+        // The only test that works on these variables.
+        let parts: Vec<String> = ["9;a", "9;b", "9;c"].map(str::to_owned).into();
+        set_left(&parts);
+        assert_eq!(left().as_deref(), Some("9;a\n9;b\n9;c"));
+        // Fewer parts after: none of the old ones is left behind them.
+        set_left(&parts[..1]);
+        assert_eq!(left().as_deref(), Some("9;a"));
+        assert!(std::env::var_os(left_name(1)).is_none() && std::env::var_os(left_name(2)).is_none());
+        set_left(&[]);
+        assert_eq!(left(), None);
     }
 }
