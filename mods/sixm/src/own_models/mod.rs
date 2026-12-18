@@ -714,9 +714,9 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
 ///
 /// [`collision::install`] decides each time from what is on the model now (its bound, its
 /// archetype and our flags, under the native lock): done, put on again after a reload, retried
-/// after a failed maker, or refused. Only the boxes are kept here, per model: a stock model's own
-/// boxes don't change, and they are read once (a bounded walk; nothing is sampled or built on the
-/// game's thread). Each outcome is logged when it differs from the model's last one.
+/// after a failed maker, or refused. Only the boxes are kept here, per model, once a walk saw the
+/// whole model or found it past a fixed limit: a stock model's own boxes and part counts don't
+/// change (a bounded walk; nothing is sampled or built on the game's thread). Each outcome is logged when it differs from the model's last one.
 pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
     static BOXES: Mutex<Vec<(u64, Arc<Vec<collision::Piece>>)>> = Mutex::new(Vec::new());
     static SAID: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
@@ -732,12 +732,17 @@ pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
     let pieces = match known {
         Some(p) => p,
         None => {
-            // None found (parts not in yet): looked for again at its next object.
-            let p = Arc::new(bounds::stock_pieces(drawable));
+            // Kept when the walk saw the whole model, or found it past a fixed limit (its whole
+            // box for good); else (parts not all in yet) its whole box is used now and the model
+            // walked again at its next object.
+            let (p, walk) = bounds::stock_pieces(drawable);
             if p.is_empty() {
                 return;
             }
-            BOXES.lock().unwrap_or_else(|e| e.into_inner()).push((key, p.clone()));
+            let p = Arc::new(p);
+            if walk != bounds::Walk::NotYet {
+                BOXES.lock().unwrap_or_else(|e| e.into_inner()).push((key, p.clone()));
+            }
             p
         }
     };
