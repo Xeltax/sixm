@@ -12,6 +12,17 @@ zone or `/w #12 hello` for player 12. Whispers still pass through the server.
 To see each player's ID by their name in chat (`Ann #5: hello`), tick
 **Settings > Players > Show player IDs in chat** while on a server. It's
 off at first, saved, and shows at once, on lines already there too.
+To star swearing out of chat (`what the f***`, slurs as stars), turn on
+**Settings > General > Filter swear words** (also under **Players**). Only
+your screen changes: others see what was typed.
+
+**Settings > General > Hide nudity** (experimental) dresses nude characters on
+your screen. Anyone without a top or bottoms (a player on one of the game's
+nude models, a player who took their clothes off, a nudist in the street) wears
+a t-shirt and shorts or pants, borrowed from someone clothed nearby. They keep
+their own skin, face and hair. Only your screen changes, and it's off at first.
+Turn it off and the borrowed clothes come off again. Nothing of their own is
+taken off.
 
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. On a server with levels (the `online` game mode), each
@@ -65,6 +76,8 @@ starts it from a copy of your story instead, each time it loads, and
 
 On a voice server, close menus, keep the game in focus and **hold N**
 to speak. Release to stop. Voice and noise suppression default to on.
+Voices heard over a radio or a phone call sound like one; turn that off in
+Settings, Voice chat, **Radio and phone sound**.
 `/voice` opens the voice controls. The supplied
 [distances](../../apps/sixm-server/resources/voice/resource.toml) are
 8 m for `/voicerange whisper`, 30 m for `/voicerange normal` and 60 m
@@ -133,6 +146,8 @@ the gesture starts once both players are ready. The kiss ends on its own.
 For **Hold hands and follow**, the person who sent the request leads. The other
 player walks alongside automatically and can steer manually. Either player can
 press **Backspace** or **B** to stop. Moving too far apart also ends the gesture.
+To stop others asking you, turn off **Let players ask me for gestures** in
+**Settings > General**: their asks are then declined without a prompt.
 Both clients and the server need support for these interactions.
 
 ### Barber shops and salons
@@ -184,7 +199,6 @@ and press the D-pad direction. A dash means no default.
 | `page_up` | Previous page or tab | Page Up | LB |
 | `page_down` | Next page or tab | Page Down | RB |
 | `hotmic` | Hot mic on or off | — | — |
-| `voicemap` | Voice range map: who is around you and inside your voice range | F11 | — |
 
 On a fresh Neo launcher profile, use **Home** for the browser and **F8**
 for the console. In the console, type a command such as `players` and

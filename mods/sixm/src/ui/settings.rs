@@ -45,6 +45,8 @@ pub struct View<'a> {
     pub players: Option<&'a [Player]>,
     /// Text chat shows each player's ID by their name.
     pub chat_ids: bool,
+    /// Text chat has its swearing starred out.
+    pub chat_filter: bool,
 }
 
 /// General's settings as they are now.
@@ -64,6 +66,10 @@ pub struct General<'a> {
     pub nameplates: bool,
     /// How far away, in metres.
     pub nameplate_range: u32,
+    /// Nude characters are dressed on this screen.
+    pub hide_nudity: bool,
+    /// Other players may ask this one for a gesture (hold hands, kiss).
+    pub gesture_asks: bool,
     /// The game is in story mode; a switch is under way.
     pub story: bool,
     pub switching: bool,
@@ -186,6 +192,12 @@ pub enum Action {
     NameplateRange(u32),
     /// Players' IDs shown by their names in text chat, or not.
     ChatIds(bool),
+    /// Nude characters dressed on this screen, or shown as they are.
+    HideNudity(bool),
+    /// Swearing starred out of text chat, or not.
+    ChatFilter(bool),
+    /// Other players may ask for gestures, or their asks are declined.
+    GestureAsks(bool),
     /// Switch to story mode (`true`) or online: the last save loads.
     Mode { story: bool },
     /// Stop hearing player `id` (`mute`), or hear them again.
@@ -421,6 +433,17 @@ impl State {
                 crate::nameplates::DEFAULT_RANGE
             ),
         );
+        let mut hidden = g.hide_nudity;
+        if ui.checkbox(&mut hidden, "Hide nudity").changed() {
+            actions.push(Action::HideNudity(hidden));
+        }
+        ui.horizontal_wrapped(|ui| {
+            hint(
+                ui,
+                "Nude players and characters wear a t-shirt and shorts or pants, and keep their own skin, face and hair. Only on your screen.",
+            );
+            ui.label(RichText::new("- Experimental").small().strong().color(LIME));
+        });
 
         group(ui, "Online", false);
         if let Some(mut on) = g.discord && ui.checkbox(&mut on, "Show FasterMP on Discord").changed() {
@@ -444,6 +467,18 @@ impl State {
         hint(
             ui,
             "Once your world is up, FasterMP goes back to the server you were in last. Not in story mode: that starts on your own.",
+        );
+
+        let mut asks = g.gesture_asks;
+        if ui
+            .checkbox(&mut asks, "Let players ask me for gestures")
+            .changed()
+        {
+            actions.push(Action::GestureAsks(asks));
+        }
+        hint(
+            ui,
+            "Players nearby can ask you to hold hands or kiss. Off: their asks are declined without asking you.",
         );
 
         group(ui, "Game mode", false);
@@ -496,7 +531,10 @@ impl State {
             actions.push(Action::Updates(updates));
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Build {}", g.build)).color(DIM));
+            match crate::update::test_label() {
+                Some(test) => ui.label(RichText::new(format!("{test} · on build {}", g.build)).color(egui::Color32::from_rgb(255, 196, 0))),
+                None => ui.label(RichText::new(format!("Build {}", g.build)).color(DIM)),
+            };
             if ui
                 .add_enabled(g.updates, egui::Button::new("Check for updates"))
                 .clicked()
@@ -537,6 +575,10 @@ impl State {
         });
         done |= ui.add_enabled(p.enabled,
             egui::Checkbox::new(&mut p.hot_mic, "Hot mic (talk without a key)")).changed();
+        done |= ui
+            .add_enabled(p.enabled, egui::Checkbox::new(&mut p.effects, "Radio and phone sound"))
+            .on_hover_text("Voices heard over a radio or a phone call sound like one. Off: every voice sounds plain")
+            .changed();
         microphones(ui, voice, p.enabled, actions);
         for (label, value, levels) in [
             ("Microphone", &mut p.mic, MIC_LEVELS),
@@ -721,6 +763,7 @@ impl State {
                                     view.players.unwrap_or_default(),
                                     view.voice.running,
                                     view.chat_ids,
+                                    view.chat_filter,
                                     actions,
                                 ),
                                 Category::Voice => {
@@ -931,12 +974,14 @@ fn shown_id(id: u32) -> Option<String> {
 
 /// Everyone on the server: their ID by their name (as `/tp` and `voice
 /// mute` take it), a dot lit while they talk, their ping, and a button to
-/// mute them (or hear them again). Then whether chat shows those IDs.
+/// mute them (or hear them again). Then whether chat shows those IDs, and
+/// whether it stars out swearing.
 fn players(
     ui: &mut egui::Ui,
     list: &[Player],
     voice: bool,
     chat_ids: bool,
+    chat_filter: bool,
     actions: &mut Vec<Action>,
 ) {
     let count = match list.len() {
@@ -1027,6 +1072,14 @@ fn players(
         ui,
         "Each name in chat gets the player's ID, as in Ann #5: hello. It is the ID /tp and /w take.",
     );
+    let mut filter = chat_filter;
+    if ui.checkbox(&mut filter, "Filter swear words in chat").changed() {
+        actions.push(Action::ChatFilter(filter));
+    }
+    hint(
+        ui,
+        "Swearing shows as f***, and slurs as stars. Only on your screen: others see what was typed.",
+    );
 }
 
 #[cfg(test)]
@@ -1063,6 +1116,8 @@ mod tests {
         players: Option<Vec<Player>>,
         /// Chat shows players' IDs, as `menu` hands it back.
         chat_ids: bool,
+        chat_filter: bool,
+        gesture_asks: bool,
     }
 
     impl Page {
@@ -1085,6 +1140,8 @@ mod tests {
                 accept_held: false,
                 players: None,
                 chat_ids: false,
+                chat_filter: false,
+                gesture_asks: true,
             }
         }
 
@@ -1109,13 +1166,13 @@ mod tests {
 
         fn frame(&mut self, events: Vec<egui::Event>, pressed: Option<u32>, step: f64) -> (Vec<Action>, egui::FullOutput) {
             self.time += step;
-            let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down", "hotmic", "voicemap"]
+            let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down", "hotmic"]
                 .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = (8..18).contains(&i); r }).collect();
             let pads = crate::keys::pad_choices();
-            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
+            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100, effects: true };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
-            let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
-            let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
+            let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, gesture_asks: self.gesture_asks, hide_nudity: false, story: self.story, switching: false };
+            let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids, chat_filter: self.chat_filter };
             let mut actions = Vec::new();
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
@@ -1178,6 +1235,7 @@ mod tests {
             hot_mic: false, noise_suppression: true,
             mic: 100,
             output: 100,
+            effects: true,
         };
         let off = Preferences {
             enabled: false,
@@ -1279,9 +1337,14 @@ mod tests {
         }
         assert_eq!(page.click("Change name"), [Action::Rename]);
         assert_eq!(
+            page.click("Let players ask me for gestures"),
+            [Action::GestureAsks(false)]
+        );
+        assert_eq!(
             page.click("Show other players' names"),
             [Action::Nameplates(false)]
         );
+        assert_eq!(page.click("Hide nudity"), [Action::HideNudity(true)]);
         assert_eq!(
             page.click("Join the last server when the game starts"),
             [Action::Autojoin(false)]
@@ -1541,6 +1604,15 @@ mod tests {
         assert_eq!(
             page.click("Show player IDs in chat"),
             [Action::ChatIds(false)]
+        );
+        assert_eq!(
+            page.click("Filter swear words in chat"),
+            [Action::ChatFilter(true)]
+        );
+        page.chat_filter = true;
+        assert_eq!(
+            page.click("Filter swear words in chat"),
+            [Action::ChatFilter(false)]
         );
     }
 

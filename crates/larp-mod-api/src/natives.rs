@@ -1615,6 +1615,17 @@ pub mod map {
     pub const _SET_PAUSEMAP_COORDS_WITH_RADIUS: u64 = 0xb8d738a41f77b3e7;
     /// `void _TRIGGER_SONAR_BLIP_ON_ENTITY(Any p0, Entity p1, Any p2)`
     pub const _TRIGGER_SONAR_BLIP_ON_ENTITY: u64 = 0x5a3b2836f385dd76;
+    /// `void _SET_NEW_WAYPOINT_AT_COORD(float x, float y, float z, int flags)`
+    ///
+    /// Static only, title+0x44C3730 -> 0x44EDDA0. Sets the player's map waypoint as a click on the pause
+    /// map does: its blip, and a GPS route to it (the CGpsManager's slot 0, the player's route). x, y and z
+    /// are three float slots, not a packed Vector3. What flags does is not known; 0 is what others pass.
+    /// SET_WAYPOINT_OFF takes it away. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage); layout and the GPS request from moooohung/pqpnavi (gtaVI/docs/gta6-natives.md), whose
+    /// driving runs set it and follow the route it makes.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_NEW_WAYPOINT_AT_COORD: u64 = 0x43d5f41aed047ff0;
 }
 
 /// The `MISC` namespace.
@@ -2211,7 +2222,13 @@ pub mod ped {
     ///
     /// title+0x4BCBFF0. -1 for an unknown tag (31086 is unknown).
     pub const GET_PED_BONE_INDEX: u64 = 0x41a551cec0bd72f7;
-    /// `Any GET_PED_CAUSE_OF_DEATH(Ped p0)`
+    /// `Any GET_PED_CAUSE_OF_DEATH(Ped ped)`
+    ///
+    /// title+0x4bcc0f0 (catalog slots v -> q, real handler). Community DB name; expected to return the
+    /// weapon or damage hash that killed ped (64-bit slot). Used by world::ped_cause_of_death; not yet
+    /// live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const GET_PED_CAUSE_OF_DEATH: u64 = 0x4d2d23a6e9001bd5;
     /// `int GET_PED_COMBAT_MOVEMENT(Ped p0)`
     pub const GET_PED_COMBAT_MOVEMENT: u64 = 0x03514c0a2156dbed;
@@ -2247,11 +2264,22 @@ pub mod ped {
     pub const GET_PED_NEARBY_VEHICLES: u64 = 0x05def27d30079634;
     /// `int GET_PED_PARACHUTE_STATE(Ped p0)`
     pub const GET_PED_PARACHUTE_STATE: u64 = 0x833686498630267d;
-    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped p0)`
+    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped ped)`
+    ///
+    /// title+0x4bcd640 (catalog slots v -> q, real handler). Community DB name; expected to return ped's
+    /// default relationship group hash (low 32 bits of the return slot). Used by world::rel_group_default;
+    /// not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH: u64 = 0xe84e1c71bd022f0f;
     /// `int GET_PED_RELATIONSHIP_GROUP_HASH(Ped p0)`
     pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9d26a0fb82422fb7;
-    /// `Ped GET_PED_SOURCE_OF_DEATH(Ped p0)`
+    /// `Entity GET_PED_SOURCE_OF_DEATH(Ped ped)`
+    ///
+    /// title+0x4bcd860 (catalog slots v -> v, real handler). Community DB name; expected to return the
+    /// killer entity guid (16 bytes) for ped. Used by world::ped_source_of_death; not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const GET_PED_SOURCE_OF_DEATH: u64 = 0x147b8d736c3749b2;
     /// `Any GET_PED_TIME_OF_DEATH(Ped p0)`
     pub const GET_PED_TIME_OF_DEATH: u64 = 0xcee51675e1677e84;
@@ -2988,7 +3016,12 @@ pub mod player {
     pub const GET_PLAYER_WANTED_LEVEL: u64 = 0xf6740262543acd06;
     /// `int GET_WANTED_LEVEL_THRESHOLD(int p0)`
     pub const GET_WANTED_LEVEL_THRESHOLD: u64 = 0x708270f8e4e5c4ca;
-    /// `bool IS_PLAYER_BEING_ARRESTED(Entity p0, int p1)`
+    /// `bool IS_PLAYER_BEING_ARRESTED(Ped ped, bool p1)`
+    ///
+    /// title+0x3e8bb00 (catalog slots q q i -> q, real handler). Community DB name; takes the 128-bit
+    /// player ped guid (two slots) and a flag (world::being_arrested passes false). Not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const IS_PLAYER_BEING_ARRESTED: u64 = 0x9c3a7c8b37e7c516;
     /// `bool IS_PLAYER_DEAD(bool p0)`
     pub const IS_PLAYER_DEAD: u64 = 0x98670c68d163c034;
@@ -3012,7 +3045,12 @@ pub mod player {
     pub const PLAYER_PED_ID: u64 = 0x6471f11ff69d8a77;
     /// `void REPORT_POLICE_SPOTTED_PLAYER(Entity p0, int p1)`
     pub const REPORT_POLICE_SPOTTED_PLAYER: u64 = 0x05963394343308c0;
-    /// `void RESET_PLAYER_ARREST_STATE(Entity p0)`
+    /// `void RESET_PLAYER_ARREST_STATE(Ped ped)`
+    ///
+    /// title+0x3e8f900 (catalog slots q q -> void, real handler). Community DB name; takes the 128-bit
+    /// player ped guid (two slots). Used by world::reset_arrest_state; not yet live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const RESET_PLAYER_ARREST_STATE: u64 = 0x3ce0e8afed6e86ce;
     /// `void RESET_PLAYER_INPUT_GAIT(bool p0)`
     pub const RESET_PLAYER_INPUT_GAIT: u64 = 0x4d8b7d649e5d1135;
@@ -3068,7 +3106,13 @@ pub mod player {
     pub const _MODIFY_PLAYER_UI_PROMPT: u64 = 0x0f91be31f8ae2b9e;
     /// `void _SET_AI_PLAYER_DEFENSE_MODIFIER_AGAINST_AI(bool p0, float p1)`
     pub const _SET_AI_PLAYER_DEFENSE_MODIFIER_AGAINST_AI: u64 = 0x6c50d96d6ebf8e00;
-    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Entity p0, int p1)`
+    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Ped ped, int disable)`
+    ///
+    /// title+0x3e91860 (catalog slots q q i -> void, real handler). Community DB name; takes the 128-bit
+    /// player ped guid (two slots) and an int flag (1 to disable, 0 to restore). Called alongside
+    /// SET_POLICE_IGNORE_PLAYER in wanted.rs and combat.rs; not independently live-tested.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const _SET_DISABLE_PLAYER_WANTED_LEVEL: u64 = 0xc6e004e4798b2ec7;
     /// `void _SET_MAX_WANTED_LEVEL_2(int p0)`
     pub const _SET_MAX_WANTED_LEVEL_2: u64 = 0xea51341d15921f32;
@@ -3386,10 +3430,12 @@ pub mod task {
     /// `void PLAY_ENTITY_SCRIPTED_ANIM(Entity entity, Any block)`
     ///
     /// Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary
-    /// joaat u32 at +8, clip joaat u32 at +12, 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28
-    /// (0xFFFFFFFF: until stopped, a one-shot then holds its last frame), flags u32 at +0x38 (0x4000 plays;
-    /// 0x400 keeps it from playing). Always the whole body: no bit of +0x38 and no field 0x10..0x7C tried
-    /// lets the ped walk meanwhile. Keep the block alive while it plays.
+    /// joaat u32 at +8, clip joaat u32 at +12, playback speed f32 at +0x14 (0: the first frame is held, as
+    /// everything before 2026-12-17 did; 2.0 is twice as fast), 1.0f at +0x18 and +0x1C, duration in ms u32
+    /// at +0x28 (0xFFFFFFFF: none), flags u32 at +0x38 (1: starts again at its end, else it ends there; 2:
+    /// holds its last frame; 0x400 keeps it from playing; 0x4000: no difference seen). Always the whole
+    /// body: no bit of +0x38 and no field 0x10..0x7C tried lets the ped walk meanwhile. Keep the block
+    /// alive while it plays.
     pub const PLAY_ENTITY_SCRIPTED_ANIM: u64 = 0xb818030e885e113a;
     /// `void REMOVE_COVER_POINT(int p0)`
     pub const REMOVE_COVER_POINT: u64 = 0xc276e8ea51d7836d;
@@ -6452,6 +6498,7 @@ pub use map::_SET_MINIMAP_FOW_SHOULD_UPDATE;
 pub use map::_SET_MINIMAP_ZONE;
 pub use mobile::_SET_MOBILE_PHONE_STATE_FOR_PED;
 pub use mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED;
+pub use map::_SET_NEW_WAYPOINT_AT_COORD;
 pub use object::_SET_OBJECT_BREAK_SCALE;
 pub use object::_SET_OBJECT_BURN_LEVEL;
 pub use object::_SET_OBJECT_INTERACTION_PRESET;
@@ -7256,6 +7303,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("MAP", "_SET_MINIMAP_ZONE", 0x439336ff59a81362),
     ("MAP", "_SET_PAUSEMAP_COORDS_WITH_RADIUS", 0xb8d738a41f77b3e7),
     ("MAP", "_TRIGGER_SONAR_BLIP_ON_ENTITY", 0x5a3b2836f385dd76),
+    ("MAP", "_SET_NEW_WAYPOINT_AT_COORD", 0x43d5f41aed047ff0),
     ("MISC", "CLEAR_AREA", 0x15882a4ec477d569),
     ("MISC", "CLEAR_OVERRIDE_WEATHER", 0x9001c33c7f5c670e),
     ("MISC", "CLEAR_WEATHER_TYPE_PERSIST", 0xece1b51627a201a3),

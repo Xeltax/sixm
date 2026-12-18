@@ -17,8 +17,8 @@ restarts on the build it has and prints why:
 - `update.json` is signed with the release key, the same check the game's own
   updates use, and its build is higher than the running one.
 - The release has a server program for this system: `sixm-server.exe` (Windows),
-  `sixm-server-linux-x86_64` or `sixm-server-linux-aarch64`. Releases so far
-  ship only the Windows one.
+  `sixm-server-linux-x86_64` or `sixm-server-linux-aarch64`. Releases before
+  build 195 ship only the Windows one.
 - The signed manifest gives the program's SHA-256, and the download matches
   it. A release that signs only the game's DLL has no server update: the
   release's `SHA256SUMS.txt` carries no signature, so it is not enough.
@@ -144,7 +144,7 @@ runs init on startup, which updates the default resources the same way.
 
 ## Which clients can join?
 
-**Protocol must match.** This source uses protocol 11 and build 194.
+**Protocol must match.** This source uses protocol 11 and build 195.
 If the client's protocol is lower, update the client. If higher, update
 the server. Neither setting below fixes a protocol mismatch.
 

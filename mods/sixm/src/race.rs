@@ -301,6 +301,8 @@ pub(crate) struct Mark {
     pub(crate) label: String,
     /// The sprite the script asked for, in place of the kind's own.
     pub(crate) icon: Option<u32>,
+    /// Resource registration, resolved before drawing. Never a native hash.
+    pub(crate) custom_icon: Option<u64>,
     /// The style that gives the icon its colour ([`PIN_COLOURS`],
     /// [`ICON_COLOURS`]).
     tint: Option<u32>,
@@ -330,7 +332,7 @@ impl Mark {
         if self.kind.beam() {
             return Err(format!("a next or finish mark is the game's own checkpoint: it takes no {field}"));
         }
-        if self.icon.is_none() {
+        if self.icon.is_none() && self.custom_icon.is_none() {
             return Err(format!("a mark's {field} needs an icon"));
         }
         let Some((_, tint)) = colours.iter().find(|(n, _)| *n == name) else {
@@ -388,8 +390,15 @@ pub(crate) fn mark(
     let kind = Kind::parse(kind).ok_or_else(|| {
         format!("unknown race mark kind {kind:?}: use next, after, finish, grid, start, organizer or place")
     })?;
-    let icon = icon_name.map(icon).transpose()?;
-    if icon.is_some() && kind.beam() {
+    let (icon, custom_icon) = match icon_name.and_then(|s| s.strip_prefix("map-icon:")) {
+        Some(id) => {
+            let id = id.parse::<u64>().ok().filter(|id| *id != 0)
+                .ok_or("invalid map icon handle")?;
+            (None, Some(id))
+        }
+        None => (icon_name.map(icon).transpose()?, None),
+    };
+    if (icon.is_some() || custom_icon.is_some()) && kind.beam() {
         return Err("a next or finish mark is the game's own checkpoint: it takes no icon".to_owned());
     }
     let label = crate::playerblips::label_text(label.unwrap_or(match kind {
@@ -400,7 +409,7 @@ pub(crate) fn mark(
         Kind::Organizer => "Race organizer",
         Kind::Place => "Place",
     }));
-    Ok(Mark { pos, kind, label, icon, tint: None, listed: None })
+    Ok(Mark { pos, kind, label, icon, custom_icon, tint: None, listed: None })
 }
 
 /// `race.marks(list)`: a list of `{x, y, z, kind, label?, icon?,
@@ -521,9 +530,10 @@ fn shares_nothing(race_traffic: Option<bool>, ambient: Option<bool>, free_roam: 
 }
 
 /// The server's world as this game should show it: the race's own while
-/// one is locked. The clock stands still at the race's time.
-pub(crate) fn locked(mut w: larp_net::World) -> larp_net::World {
-    let Some(l) = current_lock() else { return w };
+/// one is locked. The clock stands still at the race's time, and races always
+/// suppress wanted levels.
+fn locked_with(mut w: larp_net::World, lock: Option<Lock>) -> larp_net::World {
+    let Some(l) = lock else { return w };
     (w.hour, w.minute, w.second) = (l.hour, l.minute, 0);
     if l.weather != 0 {
         w.weather = l.weather;
@@ -532,7 +542,13 @@ pub(crate) fn locked(mut w: larp_net::World) -> larp_net::World {
     if !l.traffic {
         w.ambient = false;
     }
+    w.wanted = Some(false);
+    w.max_wanted = Some(0);
     w
+}
+
+pub(crate) fn locked(w: larp_net::World) -> larp_net::World {
+    locked_with(w, current_lock())
 }
 
 /// The game's handles for marks: `kind` says which family a handle is in
@@ -1679,6 +1695,25 @@ mod tests {
         set_lock(None);
         assert_eq!((w.hour, w.minute, w.second, w.weather, w.ambient), (21, 30, 0, l.weather, false));
         assert_eq!(locked(server), server);
+    }
+
+    #[test]
+    fn a_race_lock_disables_wanted_ai() {
+        let l = lock(14, 0, None, true).unwrap();
+        let server = larp_net::World {
+            wanted: Some(true),
+            max_wanted: Some(6),
+            ..Default::default()
+        };
+        let w = locked_with(server, Some(l));
+        assert_eq!(w.wanted, Some(false));
+        assert_eq!(w.max_wanted, Some(0));
+        assert!(!w.effective_wanted());
+        assert_eq!(w.effective_max_wanted(), 0);
+        // Without a race lock, the server's wanted settings pass through.
+        let unlocked = locked_with(server, None);
+        assert!(unlocked.effective_wanted());
+        assert_eq!(unlocked.effective_max_wanted(), 6);
     }
 
     #[test]
