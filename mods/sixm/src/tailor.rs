@@ -23,8 +23,10 @@
 //!   gone, or was answered with nobody. Until then it is kept, and the same
 //!   person asked for again is made from it ([`Shop::again`]): trying again
 //!   takes no more of the game's room. Looks still waiting are bounded too,
-//!   [`MOST_OPEN_HERE`] on a spot, [`MOST_GIVEN_UP`] for those whose ped
-//!   never came (so they can never take the room of people who are here), and
+//!   [`MOST_OPEN_HERE`] on a spot, [`MOST_GIVEN_UP_OF_ONE`] of one model and
+//!   [`MOST_GIVEN_UP`] in all for those whose ped never came (so they can
+//!   never take the room of people who are here, and one model's can't stop
+//!   the others), and
 //!   [`MOST_LOOKS`] in all; past that new ones are refused. With the game's
 //!   line read, those bounds are not reached: they hold for a build where it
 //!   can't be read.
@@ -72,10 +74,18 @@ const MOST_LOOKS: usize = 120;
 /// came late and not gone yet), all spots together. Such a look holds one of
 /// the game's room for nobody here until the game's line says its request was
 /// answered ([`Shop::settle`]), so these are bounded, well under
-/// [`MOST_LOOKS`]: the rest stays for people who are here. With 16, 104 are
-/// left: room for all 64 people the game can have placed at once
-/// (`race_organizers::MOST`), the one in flight, and 39 looks kept
-/// [`LOOK_KEPT`] after their people went. With the line read, a request given
+/// [`MOST_LOOKS`]: the rest stays for people who are here.
+///
+/// They are counted by model: a model with [`MOST_GIVEN_UP_OF_ONE`] (4) of
+/// them takes no new look, and each model counts for at most 4 of these 16.
+/// So the looks of one model that can't settle (a ped of it can't be read,
+/// [`Unread`]) refuse that model's new looks only; every model is refused
+/// only once four models each hold 4. Nothing is given back for that: a look
+/// whose ped may still come stays held. One model holds more than 4 only with
+/// looks an earlier FasterMP left ([`adopt`]), which only go down: so at most
+/// 16 counted plus 16 left, 32, are held, and 88 are left: room for all 64
+/// people the game can have placed at once (`race_organizers::MOST`), the one
+/// in flight, and 23 looks kept [`LOOK_KEPT`] after their people went. With the line read, a request given
 /// up on is settled [`LOOK_KEPT`] after the line is empty, and only one is
 /// given up on at a time, after a wait: so about 10 are held at most even if
 /// every request is lost, one a second
@@ -85,7 +95,9 @@ const MOST_LOOKS: usize = 120;
 /// why) until one of these comes or is gone; one asked for again in a look
 /// still waiting is made from it.
 const MOST_GIVEN_UP: usize = 16;
-const _: () = assert!(MOST_LOOKS - MOST_GIVEN_UP > crate::race_organizers::MOST + 1);
+const MOST_GIVEN_UP_OF_ONE: usize = 4;
+const _: () = assert!(MOST_GIVEN_UP_OF_ONE < MOST_GIVEN_UP);
+const _: () = assert!(MOST_LOOKS - 2 * MOST_GIVEN_UP > crate::race_organizers::MOST + 1);
 /// The most looks kept for one spot whose ped never came, and how near two
 /// places are the same spot.
 const MOST_OPEN_HERE: usize = 4;
@@ -236,12 +248,15 @@ pub(crate) fn step(m: &Mod, model: u64, key: u64, at: Vector3) -> Step {
 }
 
 impl Shop {
-    /// Why no other look may be made now for someone at `at`.
-    fn full(&self, at: [f32; 3]) -> Option<&'static str> {
+    /// Why no other look of `model` may be made now for someone at `at`.
+    fn full(&self, model: u64, at: [f32; 3]) -> Option<&'static str> {
         let near = |l: &&Look| l.at.iter().zip(at).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() <= SAME_SPOT;
+        let given_up = self.given_up_by_model();
         if self.looks.iter().filter(|l| l.open > 0).filter(near).count() >= MOST_OPEN_HERE {
             Some("too many others never came here")
-        } else if self.given_up() >= MOST_GIVEN_UP {
+        } else if given_up.get(&model).is_some_and(|&n| n >= MOST_GIVEN_UP_OF_ONE) {
+            Some("too many people asked for in looks made to measure of this model never came: no other look of this model is made until one of them comes or is gone (other models go on)")
+        } else if given_up.values().map(|&n| n.min(MOST_GIVEN_UP_OF_ONE)).sum::<usize>() >= MOST_GIVEN_UP {
             Some("too many people asked for in looks made to measure never came: no other look is made until one of them comes or is gone")
         } else if self.in_use() >= MOST_LOOKS {
             Some("all the looks the game has room for are held for people there or still to come: no other is made until one goes back")
@@ -252,11 +267,24 @@ impl Shop {
 
     /// The looks held for someone asked for who never came: those with a
     /// request still open but the one in flight, and those that came late and
-    /// are being taken away. Counted against [`MOST_GIVEN_UP`].
+    /// are being taken away.
     fn given_up(&self) -> usize {
+        self.given_up_by_model().values().sum()
+    }
+
+    /// [`Shop::given_up`] by model, as [`MOST_GIVEN_UP_OF_ONE`] and
+    /// [`MOST_GIVEN_UP`] count them. One being taken away counts for the model
+    /// of the look it came in.
+    fn given_up_by_model(&self) -> BTreeMap<u64, usize> {
         let in_flight = |l: &Look| self.asking.is_some_and(|n| l.named(n));
-        let open = self.looks.iter().filter(|l| l.open > u32::from(in_flight(l))).count();
-        open + self.retiring.len()
+        let open = self.looks.iter().filter(|l| l.open > u32::from(in_flight(l))).map(|l| l.model);
+        let worn_by = |ped: Guid| self.looks.iter().find(|l| l.peds.iter().any(|p| p.0 == ped));
+        let retiring = self.retiring.iter().map(|r| worn_by(r.ped).map_or(ANY_MODEL, |l| l.model));
+        let mut by = BTreeMap::new();
+        for model in open.chain(retiring) {
+            *by.entry(model).or_insert(0) += 1;
+        }
+        by
     }
 
     /// The room taken in the game: a look for each ped there in it, or one.
@@ -285,7 +313,7 @@ impl Shop {
 
     fn step(&mut self, m: &Mod, model: u64, key: u64, at: Vector3) -> Step {
         let place = [at.x, at.y, at.z];
-        let full = self.full(place);
+        let full = self.full(model, place);
         if let Some((request, name)) = self.again(model, key, place) {
             m.log(&format!("people: asked again in the look still waiting for its person; {}", self.held()));
             return Step::Ready(request, name);
@@ -1083,19 +1111,21 @@ mod tests {
     #[test]
     fn those_who_never_came_hold_back_their_own_spot_only() {
         let here = [0.0, 0.0, 30.0];
-        let mut shop = Shop { looks: (1..MOST_OPEN_HERE as u32).map(look).collect(), ..Shop::default() };
-        assert_eq!(shop.full(here), None);
-        shop.looks.push(look(50));
-        assert!(shop.full(here).is_some());
-        assert_eq!(shop.full([10.0, 0.0, 30.0]), None, "the rest of the world goes on");
+        // Each of another model: no model is at its own bound.
+        let other = |n: u32| Look { model: u64::from(n) + 100, ..look(n) };
+        let mut shop = Shop { looks: (1..MOST_OPEN_HERE as u32).map(other).collect(), ..Shop::default() };
+        assert_eq!(shop.full(5, here), None);
+        shop.looks.push(other(50));
+        assert!(shop.full(5, here).is_some());
+        assert_eq!(shop.full(5, [10.0, 0.0, 30.0]), None, "the rest of the world goes on");
         // One of them came after all.
         shop.late([(ped(1), [50, 9])].into_iter());
-        assert_eq!(shop.full(here), None);
+        assert_eq!(shop.full(5, here), None);
         // In all, what the game has room for.
         shop.looks = (1..MOST_LOOKS as u32).map(|n| Look { open: 0, peds: vec![(ped(1), Instant::now())], ..look(n) }).collect();
-        assert_eq!(shop.full(here), None);
+        assert_eq!(shop.full(5, here), None);
         shop.looks[0].peds.push((ped(2), Instant::now()));
-        assert!(shop.full(here).is_some());
+        assert!(shop.full(5, here).is_some());
     }
 
     #[test]
@@ -1138,19 +1168,19 @@ mod tests {
 
     #[test]
     fn those_who_never_came_can_never_take_the_room_of_people_here() {
-        // Spread over the world: no spot is full, but as many never came as
-        // may.
-        let spread = |n: u32| Look { at: [n as f32 * 10.0, 0.0, 30.0], ..look(n) };
+        // Spread over the world and over models: no spot and no model is
+        // full, but as many never came as may.
+        let spread = |n: u32| Look { at: [n as f32 * 10.0, 0.0, 30.0], model: u64::from(n), ..look(n) };
         let mut shop = Shop { looks: (1..MOST_GIVEN_UP as u32).map(spread).collect(), ..Shop::default() };
         let elsewhere = [-50.0, 0.0, 30.0];
-        assert_eq!(shop.full(elsewhere), None);
+        assert_eq!(shop.full(5, elsewhere), None);
         // The one in flight is not given up on: it is asked for now.
         let request = shop.ask([MOST_GIVEN_UP as u32, 9, 3]);
         shop.looks.push(spread(MOST_GIVEN_UP as u32));
-        assert_eq!(shop.full(elsewhere), None);
+        assert_eq!(shop.full(5, elsewhere), None);
         // Not found: now it is, and no other look is made.
         not_found_in(&mut shop, request);
-        let why = shop.full(elsewhere).expect("refused");
+        let why = shop.full(5, elsewhere).expect("refused");
         assert!(why.contains("never came"), "{why}");
         // Every one the game can have placed still has room: they never get
         // that far.
@@ -1166,16 +1196,16 @@ mod tests {
         // However long they wait, none goes back while its ped may come.
         let much_later = Instant::now() + Duration::from_secs(100_000);
         assert!(shop.done(much_later, |_| Some(false)).is_empty());
-        assert!(shop.full(elsewhere).is_some());
+        assert!(shop.full(5, elsewhere).is_some());
         // One comes late: its room is still held while it is taken away.
         assert_eq!(shop.late([(ped(1), [3, 9])].into_iter()), [ped(1)]);
-        assert!(shop.full(elsewhere).is_some());
+        assert!(shop.full(5, elsewhere).is_some());
         // Gone, and its look back: room for another.
         let now = Instant::now();
         assert!(shop.retire(now, |_| Some(false), |_| ()).is_empty());
-        assert_eq!(shop.full(elsewhere), None);
+        assert_eq!(shop.full(5, elsewhere), None);
         assert_eq!(shop.done(now + LOOK_KEPT * 2, |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [3]);
-        assert_eq!(shop.full(elsewhere), None);
+        assert_eq!(shop.full(5, elsewhere), None);
     }
 
     #[test]
@@ -1260,25 +1290,36 @@ mod tests {
     #[test]
     fn a_lost_request_is_settled_so_the_bound_is_never_reached() {
         // Worse than can be: every request lost, a new one given up on every
-        // second (one is asked for at a time, and given up on after 6 s),
-        // each on a spot of its own, the game's line empty between.
-        let start = Instant::now();
-        let mut shop = Shop::default();
-        let mut most = 0;
-        for s in 0..1000u32 {
-            let now = start + Duration::from_secs(u64::from(s));
-            let place = [s as f32 * 10.0, 0.0, 30.0];
-            assert_eq!(shop.full(place), None, "refused at {s} s");
-            let request = shop.ask([s + 1, 9, 3]);
-            shop.looks.push(Look { at: place, ..look(s + 1) });
-            not_found_in(&mut shop, request);
-            // Then the turn of the game: the line is empty.
-            shop.settle(now, Some(0), &Unread::NOTHING);
-            shop.done(now, |_| Some(false));
-            most = most.max(shop.given_up());
-        }
-        assert!(most < MOST_GIVEN_UP, "{most}");
-        assert_eq!((most, shop.looks.len()), (LOOK_KEPT.as_secs() as usize, LOOK_KEPT.as_secs() as usize));
+        // `every` seconds (one is asked for at a time, and given up on after
+        // 6 s), each on a spot of its own, of `models` models in turn, the
+        // game's line empty between. The most held given up, of any one model.
+        let lose = |every: u64, models: u32| {
+            let start = Instant::now();
+            let mut shop = Shop::default();
+            let (mut most, mut most_of_one) = (0, 0);
+            for s in 0..1000u32 {
+                let now = start + Duration::from_secs(u64::from(s) * every);
+                let place = [s as f32 * 10.0, 0.0, 30.0];
+                let model = u64::from(s % models) + 1;
+                assert_eq!(shop.full(model, place), None, "refused at {s}");
+                let request = shop.ask([s + 1, 9, 3]);
+                shop.looks.push(Look { at: place, model, ..look(s + 1) });
+                not_found_in(&mut shop, request);
+                // Then the turn of the game: the line is empty.
+                shop.settle(now, Some(0), &Unread::NOTHING);
+                shop.done(now, |_| Some(false));
+                most = most.max(shop.given_up());
+                most_of_one = most_of_one.max(shop.given_up_by_model().into_values().max().unwrap_or(0));
+            }
+            (most, most_of_one, shop.looks.len())
+        };
+        // One a second, over four models: 10 held, under 16, none at 4.
+        let (most, of_one, held) = lose(1, 4);
+        assert!(most < MOST_GIVEN_UP && of_one < MOST_GIVEN_UP_OF_ONE, "{most} {of_one}");
+        assert_eq!((most, held), (LOOK_KEPT.as_secs() as usize, LOOK_KEPT.as_secs() as usize));
+        // All of one model, at the pace the game allows (one each 6 s): 2.
+        let (_, of_one, _) = lose(6, 1);
+        assert!(of_one < MOST_GIVEN_UP_OF_ONE, "{of_one}");
     }
 
     /// [`not_found`] on this shop.
@@ -1292,7 +1333,7 @@ mod tests {
         // Handed on by a FasterMP with more given up than this one allows.
         let spread = |n: u32| Look { at: [n as f32 * 10.0, 0.0, 30.0], ..look(n) };
         let mut shop = Shop { looks: (1..=MOST_LOOKS as u32).map(spread).collect(), ..Shop::default() };
-        assert!(shop.full([-50.0, 0.0, 30.0]).is_some());
+        assert!(shop.full(5, [-50.0, 0.0, 30.0]).is_some());
         assert!(shop.done(Instant::now() + Duration::from_secs(100_000), |_| Some(false)).is_empty());
         assert_eq!(shop.looks.len(), MOST_LOOKS);
     }
@@ -1439,7 +1480,7 @@ mod tests {
         // A look of version 1 given up on has no place: it holds no spot.
         let shop = Shop { looks: one, ..Shop::default() };
         assert!(shop.looks[1].at.iter().all(|v| v.is_nan()));
-        assert_eq!(shop.full([0.0; 3]), None);
+        assert_eq!(shop.full(5, [0.0; 3]), None);
         for bad in ["1;1 1 1 3 n 5 0 0 0", "2;1 1 1 3 n", "2;1 1 1 3 w b", "2;1 1 1 3 a 5 0 0 0 d", "2;1 1 1 3 x", "2;0 1 1 3 w b c"] {
             assert!(read(bad).is_none(), "{bad:?}");
         }
@@ -1546,43 +1587,69 @@ mod tests {
 
     #[test]
     fn at_the_limit_lost_requests_settle_and_new_looks_are_taken_again() {
-        // As many lost requests as may wait, each on a spot of its own: one a
-        // look of version 1 (no model), the rest of model 5. No other look is
-        // made.
+        // Model 5's people never come, and a ped of model 5 can't be read:
+        // its looks can't settle. Every other ped is read.
         let start = Instant::now();
+        let later = start + LOOK_KEPT;
         let elsewhere = [-50.0, 0.0, 30.0];
-        let mut shop = Shop::default();
-        answered(&mut shop, 1, ANY_MODEL, start);
-        for n in 2..=MOST_GIVEN_UP as u32 {
-            assert_eq!(shop.full(elsewhere), None, "refused at {n}");
-            answered(&mut shop, n, 5, start);
-        }
-        assert!(shop.full(elsewhere).expect("refused").contains("never came"));
-        // A ped of model 9 whose look can't be read: it holds back the look of
-        // version 1 only.
-        let models = HashSet::from([ANY_MODEL, 5]);
-        let model_of = |g: Guid| Some(if g == ped(1) { 9 } else { 5 });
+        let models = HashSet::from([ANY_MODEL, 5, 6]);
+        let model_of = |g: Guid| Some(if g == ped(1) { 5 } else { 6 });
         let made_from = |g: Guid| if g == ped(1) { None } else { Some(None) };
         let (found, unread) = scan(Some(vec![ped(1), ped(2)]), &models, model_of, made_from);
-        assert!(found.is_empty() && unread.blocks(ANY_MODEL) && !unread.blocks(5));
-        // Not before LOOK_KEPT: still refused.
-        assert_eq!(shop.settle(start + LOOK_KEPT / 2, Some(0), &unread), 0);
-        assert!(shop.full(elsewhere).is_some());
-        // Then the others settle, their looks go back, and a new person with
-        // `pieces` is taken again, while the look of version 1 stays held.
-        let later = start + LOOK_KEPT;
-        assert_eq!(shop.settle(later, Some(0), &unread), MOST_GIVEN_UP - 1);
-        assert_eq!(shop.done(later, |_| Some(false)).len(), MOST_GIVEN_UP - 1);
-        assert_eq!((shop.given_up(), shop.looks.len(), shop.looks[0].model), (1, 1, ANY_MODEL));
-        assert_eq!(shop.full(elsewhere), None);
-        let request = shop.ask([100, 9, 3]);
-        shop.looks.push(Look { at: elsewhere, ..look(100) });
-        shop.worn_by(request, ped(3));
-        assert_eq!((shop.looks[1].open, shop.looks[1].peds.len(), shop.given_up()), (0, 1, 1));
-        // Once that ped is read, wearing nothing of ours, the last one goes too.
-        let (_, unread) = scan(Some(vec![ped(1), ped(2)]), &models, model_of, |_| Some(None));
+        assert!(found.is_empty() && unread.blocks(5) && unread.blocks(ANY_MODEL) && !unread.blocks(6));
+        // Model 5 fills its share, beside a look of version 1 (no model): its
+        // new looks are refused, and the log says why. Model 6 is not.
+        let mut shop = Shop::default();
+        answered(&mut shop, 99, ANY_MODEL, start);
+        for n in 1..=MOST_GIVEN_UP_OF_ONE as u32 {
+            assert_eq!(shop.full(5, elsewhere), None, "refused at {n}");
+            answered(&mut shop, n, 5, start);
+        }
+        let why = shop.full(5, elsewhere).expect("refused");
+        assert!(why.contains("of this model never came") && why.contains("other models go on"), "{why}");
+        assert_eq!(shop.full(6, elsewhere), None);
+        // A person of model 6 is asked for and never comes either: that look
+        // settles and goes back, those of 5 and the version 1 one stay held
+        // however long that ped isn't read.
+        answered(&mut shop, 50, 6, start);
         assert_eq!(shop.settle(later, Some(0), &unread), 1);
-        assert_eq!(shop.given_up(), 0);
+        assert_eq!(shop.done(later, |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [50]);
+        for s in 1..100 {
+            assert_eq!(shop.settle(later + Duration::from_secs(s), Some(0), &unread), 0);
+        }
+        assert_eq!(shop.given_up(), MOST_GIVEN_UP_OF_ONE + 1);
+        assert!(shop.full(5, elsewhere).is_some());
+        // Another of model 6 is taken, and comes.
+        assert_eq!(shop.full(6, elsewhere), None);
+        let request = shop.ask([60, 9, 3]);
+        shop.looks.push(Look { at: elsewhere, model: 6, ..look(60) });
+        shop.worn_by(request, ped(3));
+        assert_eq!(shop.given_up(), MOST_GIVEN_UP_OF_ONE + 1);
+        // Once that ped of 5 is read, wearing nothing of ours, the looks of 5
+        // and of version 1 settle and go back, and model 5 is taken again.
+        let (_, unread) = scan(Some(vec![ped(1), ped(2)]), &models, model_of, |_| Some(None));
+        assert_eq!(shop.settle(later, Some(0), &unread), MOST_GIVEN_UP_OF_ONE + 1);
+        assert_eq!(shop.done(later, |_| Some(false)).len(), MOST_GIVEN_UP_OF_ONE + 1);
+        assert_eq!((shop.given_up(), shop.full(5, elsewhere)), (0, None));
+        let request = shop.ask([70, 9, 3]);
+        shop.looks.push(Look { at: elsewhere, ..look(70) });
+        shop.worn_by(request, ped(4));
+        assert_eq!((shop.looks.len(), shop.given_up()), (2, 0));
+
+        // All 16 of one model, left by an earlier FasterMP: they stay held,
+        // that model is refused, the others are not.
+        let spread = |n: u32, model: u64| Look { at: [n as f32 * 10.0, 0.0, 30.0], model, ..look(n) };
+        let shop = Shop { looks: (1..=MOST_GIVEN_UP as u32).map(|n| spread(n, 5)).collect(), ..Shop::default() };
+        assert_eq!(shop.given_up(), MOST_GIVEN_UP);
+        assert!(shop.full(5, elsewhere).is_some());
+        assert_eq!(shop.full(6, elsewhere), None);
+        // Every model is refused only once four models each hold their 4.
+        let four = |n: u32| spread(n, 5 + u64::from(n) / MOST_GIVEN_UP_OF_ONE as u64);
+        let mut shop = Shop { looks: (0..MOST_GIVEN_UP as u32 - 1).map(four).collect(), ..Shop::default() };
+        assert_eq!(shop.full(9, elsewhere), None);
+        shop.looks.push(four(MOST_GIVEN_UP as u32 - 1));
+        let why = shop.full(9, elsewhere).expect("refused");
+        assert!(why.contains("never came") && !why.contains("of this model"), "{why}");
     }
 
     #[test]
