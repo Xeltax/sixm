@@ -116,6 +116,8 @@ struct State {
     /// When a placed person was last seen being asked of the game
     /// ([`people_asking`]).
     people: Option<Instant>,
+    /// The health the body we are in now is to keep ([`even_out`]).
+    even: Option<Even>,
 }
 
 impl State {
@@ -193,7 +195,7 @@ impl Skin {
 const BETWEEN: Duration = Duration::from_secs(8);
 
 static STATE: Mutex<State> =
-    Mutex::new(State { asked: None, pending: None, active: None, last: None, making: None, people: None });
+    Mutex::new(State { asked: None, pending: None, active: None, last: None, making: None, people: None, even: None });
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -313,6 +315,67 @@ fn carried(health: i32, was: Option<i32>, most: i32) -> i32 {
         i64::from(health) * i64::from(most) / i64::from(w)
     });
     share.clamp(1, i64::from(most)) as i32
+}
+
+/// The health a new body is to have, and since when it is the player's.
+#[derive(Clone, Copy)]
+struct Even {
+    ped: Guid,
+    most: i32,
+    health: i32,
+    since: Instant,
+    tries: u32,
+}
+
+/// The game takes a moment to count a body as its player's, and changes its
+/// health then: a made body that had 199 of 200 when it was taken read 76 of
+/// 200 by the next change (bench, 2026-12-18), so every change after the
+/// first took more than half the player's health.
+const COUNTED_AFTER: Duration = Duration::from_millis(300);
+/// How many times it is set again, each [`COUNTED_AFTER`] apart.
+const EVEN_TRIES: u32 = 3;
+
+/// Gives the body we are in now, once the game counts it as its player's,
+/// the health it was given at the change. Only in the second after it: a
+/// hurt later is the player's own.
+fn even_out(m: &Mod) {
+    let Some(e) = state().even.filter(|e| e.since.elapsed() >= COUNTED_AFTER) else { return };
+    state().even = None;
+    if game::player_ped(m) != Some(e.ped) || world::is_dead(m, e.ped) { return; }
+    let (max, health) = (world::max_health(m, e.ped), world::health(m, e.ped));
+    let Some((more, h)) = evened(e.most, e.health, max, health) else { return };
+    if let Some(more) = more {
+        world::set_max_health(m, e.ped, more);
+    }
+    world::set_health(m, e.ped, h);
+    m.log(&format!(
+        "skin: health read {health:?} of {max:?} once the game counted the body as ours; set {h} of {}",
+        more.unwrap_or(e.most)
+    ));
+    if e.tries + 1 < EVEN_TRIES {
+        state().even = Some(Even { since: Instant::now(), tries: e.tries + 1, ..e });
+    }
+}
+
+/// What to set so that the body reads `most` health at most and `target` at
+/// least, given what it reads (`max`, `health`): the maximum, if it must
+/// change, and the health. `None` when it reads right, or can't be read, or
+/// it is dead.
+fn evened(most: i32, target: i32, max: Option<i32>, health: Option<i32>) -> Option<(Option<i32>, i32)> {
+    let (max, health) = (max?, health?);
+    if max <= 0 || health <= 0 { return None; }
+    let more = if max < most { made_up(most, max) } else if max > most { Some(most) } else { None };
+    if more.is_none() && health >= target { return None; }
+    Some((more, if health < target { target } else { health.min(most) }))
+}
+
+/// What to set so that `most` is read, when setting `most` reads as `read`
+/// (the game may give its player a part of what is set).
+fn made_up(most: i32, read: i32) -> Option<i32> {
+    if read <= 0 || read >= most { return None; }
+    let (most, read) = (i64::from(most), i64::from(read));
+    // Up: a point too many rather than one lost at each change.
+    i32::try_from((most * most + read - 1) / read).ok()
 }
 
 fn own_style(m: &Mod, g: Guid) -> Option<i32> {
@@ -475,6 +538,7 @@ pub fn stop(m: &Mod) {
 /// Moves an asked change on.
 pub fn tick(m: &Mod) {
     maintain(m);
+    even_out(m);
     let asked = state().asked.take();
     match asked {
         Some(Ask::Back) => {
@@ -693,12 +757,15 @@ fn go_into(m: &Mod, player: Guid, ped: Guid, model: u64, discard: impl FnOnce(Gu
     if let Some(most) = most {
         world::set_max_health(m, ped, most);
     }
-    if let Some(h) = health {
-        world::set_health(m, ped, most.map_or(h, |most| carried(h, was, most)));
+    let target = health.map(|h| most.map_or(h, |most| carried(h, was, most)));
+    if let Some(h) = target {
+        world::set_health(m, ped, h);
     }
     {
         let mut s = state();
         let checked = Instant::now();
+        // And again once the game counts it as the player's.
+        s.even = most.zip(target).map(|(most, health)| Even { ped, most, health, since: checked, tries: 0 });
         s.active = Some(Skin {
             own,
             borrowed: ped, model, style: wanted, checked, home: false,
@@ -711,7 +778,7 @@ fn go_into(m: &Mod, player: Guid, ped: Guid, model: u64, discard: impl FnOnce(Gu
     // CHANGE_PLAYER_PED is unsafe; maintain retries in place.
     apply_style(m, ped, wanted, true);
     m.log(&format!(
-        "skin: now {:x} ({ped}), health {:?} of {:?}",
+        "skin: now {:x} ({ped}), health {:?} of {:?} (the body before read {health:?} of {was:?})",
         model,
         world::health(m, ped),
         world::max_health(m, ped)
@@ -722,7 +789,7 @@ fn go_into(m: &Mod, player: Guid, ped: Guid, model: u64, discard: impl FnOnce(Gu
 /// The state as it is when nothing was asked, for tests that touch it.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
-    *state() = State { asked: None, pending: None, active: None, last: None, making: None, people: None };
+    *state() = State { asked: None, pending: None, active: None, last: None, making: None, people: None, even: None };
 }
 
 #[cfg(test)]
@@ -730,11 +797,44 @@ mod tests {
     use super::*;
 
     fn blank() -> State {
-        State { asked: None, pending: None, active: None, last: None, making: None, people: None }
+        State { asked: None, pending: None, active: None, last: None, making: None, people: None, even: None }
     }
 
     fn making(key: u64) -> Pending {
         Pending::new(7, None, Some(Fitting { key, ..Fitting::default() }))
+    }
+
+    #[test]
+    fn health_is_set_again_once_the_game_has_changed_it() {
+        // Read right: nothing to do.
+        assert_eq!(evened(200, 199, Some(200), Some(199)), None);
+        assert_eq!(evened(200, 150, Some(200), Some(180)), None, "healed meanwhile: kept");
+        // The game took health off (the bench: 76 of 200 for 199).
+        assert_eq!(evened(200, 199, Some(200), Some(76)), Some((None, 199)));
+        // It gave a part of the maximum: set so that the whole is read.
+        assert_eq!(evened(200, 199, Some(130), Some(130)), Some((Some(308), 199)));
+        // More than ours: ours, and no more health than that.
+        assert_eq!(evened(200, 150, Some(500), Some(400)), Some((Some(200), 200)));
+        // Unread or dead: left alone.
+        assert_eq!(evened(200, 199, None, Some(76)), None);
+        assert_eq!(evened(200, 199, Some(200), None), None);
+        assert_eq!(evened(200, 199, Some(200), Some(0)), None);
+    }
+
+    #[test]
+    fn the_most_health_is_the_same_after_any_number_of_changes() {
+        // A game that gives its player 65 % of what is set.
+        let game = |set: i32| set * 65 / 100;
+        for start in [200, 130, 100, 65, 10] {
+            let mut most = start;
+            for _ in 0..20 {
+                most = game(made_up(most, game(most)).unwrap_or(most));
+            }
+            assert!((start..=start + 2).contains(&most), "{start} became {most}");
+        }
+        assert_eq!(made_up(100, 100), None);
+        assert_eq!(made_up(100, 120), None);
+        assert_eq!(made_up(100, 0), None, "unread, or dead: left as set");
     }
 
     #[test]
