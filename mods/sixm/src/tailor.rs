@@ -16,14 +16,18 @@
 //! - Until then it is kept, and the same person asked for again is made from
 //!   it ([`Shop::again`]): trying again takes no more of the game's room.
 //!   A look whose ped may still come is never given back, as nothing says
-//!   it won't: such looks are bounded instead, [`MOST_OPEN_HERE`] on a spot
-//!   and [`MOST_LOOKS`] in all, and past that new ones are refused.
+//!   it won't: such looks are bounded instead, [`MOST_OPEN_HERE`] on a spot,
+//!   [`MOST_GIVEN_UP`] for those whose ped never came (so they can never take
+//!   the room of people who are here), and [`MOST_LOOKS`] in all; past that
+//!   new ones are refused.
 //! - One that comes late is taken away, again and again if need be, and its
 //!   look is held until the game says it is gone ([`Shop::retire`]).
 //! - That holds over an update too: FasterMP unloads without knowing that its
 //!   people are gone, and one it asked for may come after it. So no look is
 //!   given back then: they are left to the FasterMP loaded next, with the
-//!   tries left to take away those that came late ([`adopt`]).
+//!   tries left to take away those that came late ([`adopt`]). What an older
+//!   FasterMP left is read too, and one this FasterMP can't read is kept for
+//!   the next, never dropped unread.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -56,6 +60,20 @@ const LOOK_KEPT: Duration = Duration::from_secs(10);
 /// The most looks in all: the game has room for some 125. Past that, new
 /// looks are refused until one goes back.
 const MOST_LOOKS: usize = 120;
+/// The most looks whose ped was asked for and never came (given up on, or
+/// came late and not gone yet), all spots together. Such a look holds one of
+/// the game's room for nobody here, and is never given back while its ped may
+/// still come, so these alone are bounded, well under [`MOST_LOOKS`]: the rest
+/// stays for people who are here. With 16, 104 are left: room for all 64 people
+/// the game can have placed at once (`race_organizers::MOST`), the one in
+/// flight, and 39 looks kept [`LOOK_KEPT`] after their people went. In the
+/// game no request has been lost yet (every ped came within 0.3 s, at most 11
+/// looks held at once), so 16 is not reached in use: it is the bound for a
+/// game that loses requests. Past it, a new person with `pieces` who would
+/// need another look is `failed` (the log says why) until one of these comes
+/// or is gone; one asked for again in a look still waiting is made from it.
+const MOST_GIVEN_UP: usize = 16;
+const _: () = assert!(MOST_LOOKS - MOST_GIVEN_UP > crate::race_organizers::MOST + 1);
 /// The most looks kept for one spot whose ped never came, and how near two
 /// places are the same spot.
 const MOST_OPEN_HERE: usize = 4;
@@ -129,8 +147,8 @@ struct Shop {
     requests: u64,
     asking: Option<[u32; 2]>,
     looked: Option<Instant>,
-    /// The looks held, and those of them waiting for a ped, as last logged.
-    told: (usize, usize),
+    /// [`Shop::counts`], as last logged.
+    told: (usize, usize, usize),
     /// Those that came late and are not gone yet.
     retiring: Vec<Retiring>,
 }
@@ -208,11 +226,22 @@ impl Shop {
         let near = |l: &&Look| l.at.iter().zip(at).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() <= SAME_SPOT;
         if self.looks.iter().filter(|l| l.open > 0).filter(near).count() >= MOST_OPEN_HERE {
             Some("too many others never came here")
+        } else if self.given_up() >= MOST_GIVEN_UP {
+            Some("too many people asked for in looks made to measure never came: no other look is made until one of them comes or is gone")
         } else if self.in_use() >= MOST_LOOKS {
             Some("all the looks the game has room for are held for people there or still to come: no other is made until one goes back")
         } else {
             None
         }
+    }
+
+    /// The looks held for someone asked for who never came: those with a
+    /// request still open but the one in flight, and those that came late and
+    /// are being taken away. Counted against [`MOST_GIVEN_UP`].
+    fn given_up(&self) -> usize {
+        let in_flight = |l: &Look| self.asking.is_some_and(|n| l.named(n));
+        let open = self.looks.iter().filter(|l| l.open > u32::from(in_flight(l))).count();
+        open + self.retiring.len()
     }
 
     /// The room taken in the game: a look for each ped there in it, or one.
@@ -547,14 +576,18 @@ impl Shop {
         }
     }
 
-    /// The looks held, and those of them still waiting for a ped.
-    fn counts(&self) -> (usize, usize) {
-        (self.looks.len(), self.looks.iter().filter(|l| l.open > 0).count())
+    /// The looks held, those of them still waiting for a ped, and those held
+    /// for people who never came or came late ([`Shop::given_up`]).
+    fn counts(&self) -> (usize, usize, usize) {
+        let waiting = self.looks.iter().filter(|l| l.open > 0).count();
+        (self.looks.len(), waiting, self.given_up())
     }
 
     fn held(&self) -> String {
-        let (all, waiting) = self.counts();
-        format!("{all} looks held, {waiting} waiting for their person")
+        let (all, waiting, given_up) = self.counts();
+        format!(
+            "{all} looks held, {waiting} waiting for their person; {given_up} held for people who never came or came late (at most {MOST_GIVEN_UP})"
+        )
     }
 }
 
@@ -595,9 +628,24 @@ pub(crate) fn unload(m: &Mod) {
     // A try for those that came late whose time has come (never sooner: a
     // second delete too soon can crash the game); the rest go on after.
     shop.retire_now(m);
-    if let Some(text) = write(&shop.looks, &shop.retiring) {
-        // SAFETY: Windows keeps its own lock on the environment.
-        unsafe { std::env::set_var(LEFT, text) };
+    let Some(text) = write(&shop.looks, &shop.retiring) else { return };
+    let kept = std::env::var(LEFT).ok();
+    let (text, dropped) = hand_on(kept.as_deref(), text);
+    if dropped {
+        m.log("people: what an earlier FasterMP left, which this one could not read, is dropped: there is no room for it beside this one's looks");
+    }
+    // SAFETY: Windows keeps its own lock on the environment.
+    unsafe { std::env::set_var(LEFT, text) };
+}
+
+/// What is left at unload: `ours`, after what an earlier FasterMP left that
+/// this one could not read (`kept`), one per line, unless both together are
+/// too long; then ours alone, and whether `kept` was dropped.
+fn hand_on(kept: Option<&str>, ours: String) -> (String, bool) {
+    match kept {
+        Some(kept) if kept.len() + 1 + ours.len() <= MOST_LEFT => (format!("{kept}\n{ours}"), false),
+        Some(_) => (ours, true),
+        None => (ours, false),
     }
 }
 
@@ -606,28 +654,59 @@ pub(crate) fn unload(m: &Mod) {
 /// looks go back as ever ([`tick`]).
 pub(crate) fn adopt(m: &Mod) {
     let Ok(text) = std::env::var(LEFT) else { return };
-    // SAFETY: as in `unload`. Gone at once: nobody gives a look back twice.
-    unsafe { std::env::remove_var(LEFT) };
-    let Some((looks, retiring)) = read(&text) else {
-        m.log("people: the looks left at the last unload could not be read; they stay with the game");
-        return;
-    };
-    m.log(&format!(
-        "people: {} looks of before the update taken over, and {} people still to take away",
-        looks.len(),
-        retiring.len()
-    ));
+    let (taken, kept) = take_over(&text);
+    // SAFETY: as in `unload`. What is taken over is gone from there at once,
+    // so nobody gives a look back twice; what could not be read stays.
+    match &kept {
+        None => unsafe { std::env::remove_var(LEFT) },
+        Some(kept) => unsafe { std::env::set_var(LEFT, kept) },
+    }
+    for (version, looks, retiring) in &taken {
+        m.log(&format!(
+            "people: {} looks of before the update taken over (written as version {version}), and {} people still to take away",
+            looks.len(),
+            retiring.len()
+        ));
+    }
+    if let Some(kept) = &kept {
+        for line in kept.lines() {
+            let version = line.split(';').next().unwrap_or_default();
+            m.log(&format!(
+                "people: looks left at an unload, written as version {version:.8}, could not be read; kept for a FasterMP that can, and their looks stay with the game"
+            ));
+        }
+    }
     with_shop(|shop| {
-        shop.looks.extend(looks);
-        shop.retiring.extend(retiring);
+        for (_, looks, retiring) in taken {
+            shop.looks.extend(looks);
+            shop.retiring.extend(retiring);
+        }
     });
+}
+
+/// A record taken over: the version it was written as, and what it holds.
+type Taken<'a> = (&'a str, Vec<Look>, Vec<Retiring>);
+
+/// Of what was left (one record a line, oldest first), those that can be read,
+/// with the version each was written as, and the lines of the others, as they
+/// were.
+fn take_over(text: &str) -> (Vec<Taken<'_>>, Option<String>) {
+    let (mut taken, mut kept) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        match read(line) {
+            Some((looks, retiring)) => taken.push((line.split(';').next().unwrap_or_default(), looks, retiring)),
+            None => kept.push(line),
+        }
+    }
+    (taken, (!kept.is_empty()).then(|| kept.join("\n")))
 }
 
 /// What one FasterMP leaves the next in this process. Windows takes 32,767
 /// characters; [`MOST_LOOKS`] keeps it to two thirds of that, with as many
 /// being taken away.
 const LEFT: &str = "SIXM_PEOPLES_LOOKS";
-/// The way it is written: another one is not read.
+const MOST_LEFT: usize = 32_000;
+/// The way it is written. Those before are read too ([`read`]).
 const WRITTEN: &str = "4";
 
 /// A line for each look, in hex: its four words, its key, model and place, how
@@ -655,12 +734,26 @@ fn write(looks: &[Look], retiring: &[Retiring]) -> Option<String> {
     Some(out)
 }
 
-/// What [`write`] wrote; none if any of it isn't. The times begin again: when
+/// What [`write`] wrote, or a FasterMP before it; none if any of it isn't, or
+/// it is written in a way this one doesn't know. The times begin again: when
 /// anyone was last seen isn't known.
+///
+/// - Version 3 is version 4 with nobody being taken away (no `r` lines).
+/// - Versions 1 and 2 have a line per look: its four words, then `w` and the
+///   ped wearing it; or `n` for one whose ped was given up on (version 2 adds
+///   its model and place); or `a`, its model and place, and the people there
+///   before, for one in flight. Each becomes a look of the same name, with
+///   that ped in it, or one still to come. What they didn't write is not
+///   known: the key is none (nobody asks for it again), and a place not
+///   written is no spot. A look with its model not written holds its room
+///   until FasterMP is closed, as a ped of it can't be looked for.
 fn read(text: &str) -> Option<(Vec<Look>, Vec<Retiring>)> {
     let mut lines = text.split(';');
-    if lines.next() != Some(WRITTEN) {
-        return None;
+    match lines.next()? {
+        WRITTEN => {}
+        "3" if !text.contains(";r ") => {}
+        version @ ("1" | "2") => return Some((read_before_3(version, lines)?, Vec::new())),
+        _ => return None,
     }
     let now = Instant::now();
     let hex = |line: &str| -> Option<Vec<u64>> { line.split(' ').map(|w| u64::from_str_radix(w, 16).ok()).collect() };
@@ -693,6 +786,42 @@ fn read(text: &str) -> Option<(Vec<Look>, Vec<Retiring>)> {
         })
         .collect::<Option<Vec<_>>>()?;
     Some((looks, retiring))
+}
+
+/// The looks of [`read`]'s versions 1 and 2, as they are now.
+fn read_before_3<'a>(version: &str, lines: impl Iterator<Item = &'a str>) -> Option<Vec<Look>> {
+    let now = Instant::now();
+    let hex = |w: Option<&str>| u64::from_str_radix(w?, 16).ok();
+    let small = |w: Option<&str>| u32::from_str_radix(w?, 16).ok();
+    lines
+        .map(|line| {
+            let mut words = line.split(' ');
+            let made = Made::from_words([small(words.next())?, small(words.next())?, small(words.next())?, small(words.next())?])?;
+            let look = |model, at, open, peds| Look { made, key: 0, model, at, open, peds };
+            let place = |words: &mut std::str::Split<'a, char>| -> Option<(u64, [f32; 3])> {
+                let model = hex(words.next())?;
+                let at = [small(words.next())?, small(words.next())?, small(words.next())?];
+                Some((model, at.map(f32::from_bits)))
+            };
+            let out = match words.next()? {
+                "w" => look(0, [f32::NAN; 3], 0, vec![(Guid { low: hex(words.next())?, high: hex(words.next())? }, now)]),
+                "n" if version == "1" => look(0, [f32::NAN; 3], 1, Vec::new()),
+                kind @ ("n" | "a") => {
+                    let (model, at) = place(&mut words)?;
+                    if kind == "a" {
+                        // The people there before: no longer needed, the look's name says whose a ped is.
+                        let before: Vec<_> = words.by_ref().map(|w| hex(Some(w))).collect::<Option<_>>()?;
+                        if before.len() % 2 != 0 {
+                            return None;
+                        }
+                    }
+                    look(model, at, 1, Vec::new())
+                }
+                _ => return None,
+            };
+            words.next().is_none().then_some(out)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -855,24 +984,61 @@ mod tests {
     }
 
     #[test]
-    fn with_no_room_left_a_look_still_awaited_is_never_given_back_and_new_ones_are_refused() {
-        // Spread over the world: no spot is full, the game is.
+    fn those_who_never_came_can_never_take_the_room_of_people_here() {
+        // Spread over the world: no spot is full, but as many never came as
+        // may.
         let spread = |n: u32| Look { at: [n as f32 * 10.0, 0.0, 30.0], ..look(n) };
-        let mut shop = Shop { looks: (1..=MOST_LOOKS as u32).map(spread).collect(), ..Shop::default() };
+        let mut shop = Shop { looks: (1..MOST_GIVEN_UP as u32).map(spread).collect(), ..Shop::default() };
         let elsewhere = [-50.0, 0.0, 30.0];
-        assert!(shop.full(elsewhere).is_some_and(|why| why.contains("no other is made")));
+        assert_eq!(shop.full(elsewhere), None);
+        // The one in flight is not given up on: it is asked for now.
+        let request = shop.ask([MOST_GIVEN_UP as u32, 9, 3]);
+        shop.looks.push(spread(MOST_GIVEN_UP as u32));
+        assert_eq!(shop.full(elsewhere), None);
+        // Not found: now it is, and no other look is made.
+        not_found_in(&mut shop, request);
+        let why = shop.full(elsewhere).expect("refused");
+        assert!(why.contains("never came"), "{why}");
+        // Every one the game can have placed still has room: they never get
+        // that far.
+        let here = |n: u32| Look { open: 0, peds: vec![(ped(u64::from(n)), Instant::now())], at: [0.0, 500.0, 30.0], ..look(n) };
+        let mut people = Shop { looks: shop.looks.iter().map(|l| spread(l.made.name[0])).collect(), ..Shop::default() };
+        people.looks.extend((100..100 + crate::race_organizers::MOST as u32 + 1).map(here));
+        assert!(people.in_use() < MOST_LOOKS);
+        // The same person asked for again is made in the look still waiting.
+        let held = shop.looks.len();
+        assert!(shop.again(5, 7, elsewhere).is_some());
+        assert_eq!(shop.looks.len(), held);
+        shop.asking = None;
         // However long they wait, none goes back while its ped may come.
         let much_later = Instant::now() + Duration::from_secs(100_000);
         assert!(shop.done(much_later, |_| Some(false)).is_empty());
         assert!(shop.full(elsewhere).is_some());
-        // Room comes back only once a request is accounted for: its ped came
-        // and is gone.
+        // One comes late: its room is still held while it is taken away.
         assert_eq!(shop.late([(ped(1), [3, 9])].into_iter()), [ped(1)]);
+        assert!(shop.full(elsewhere).is_some());
+        // Gone, and its look back: room for another.
         let now = Instant::now();
         assert!(shop.retire(now, |_| Some(false), |_| ()).is_empty());
-        assert!(shop.done(now, |_| Some(false)).is_empty());
+        assert_eq!(shop.full(elsewhere), None);
         assert_eq!(shop.done(now + LOOK_KEPT * 2, |_| Some(false)).iter().map(|l| l.name[0]).collect::<Vec<_>>(), [3]);
         assert_eq!(shop.full(elsewhere), None);
+    }
+
+    /// [`not_found`] on this shop.
+    fn not_found_in(shop: &mut Shop, request: u64) {
+        assert!(shop.asked(request).is_some());
+        shop.asking = None;
+    }
+
+    #[test]
+    fn more_than_may_never_come_after_an_update_is_kept_but_takes_no_more() {
+        // Handed on by a FasterMP with more given up than this one allows.
+        let spread = |n: u32| Look { at: [n as f32 * 10.0, 0.0, 30.0], ..look(n) };
+        let mut shop = Shop { looks: (1..=MOST_LOOKS as u32).map(spread).collect(), ..Shop::default() };
+        assert!(shop.full([-50.0, 0.0, 30.0]).is_some());
+        assert!(shop.done(Instant::now() + Duration::from_secs(100_000), |_| Some(false)).is_empty());
+        assert_eq!(shop.looks.len(), MOST_LOOKS);
     }
 
     #[test]
@@ -976,8 +1142,71 @@ mod tests {
         let (looks, retiring) = read(good).unwrap();
         assert_eq!(looks[0].peds[0].0, Guid { low: 11, high: 12 });
         assert_eq!((retiring[0].ped, retiring[0].tries), (Guid { low: 11, high: 12 }, 2));
-        for bad in ["", "0", "3;1 1 1 3 7 5 0 0 0 1", "4;", "4;1 1 1 3", "4;1 1 1 3 7 5 0 0 0", "4;1 1 1 3 7 5 0 0 0 1 b", "4;1 1 1 4 7 5 0 0 0 1", "4;0 1 1 3 7 5 0 0 0 1", "4;1 1 1 3 7 5 0 0 100000000 1", "4;1 1 1 3 7 5 0 0 0 1;x", "4;1 1 1 3 7 5 0 0 0 1;r b c 2", "4;1 1 1 3 7 5 0 0 0 1;r b c 6 0", "4;1 1 1 3 7 5 0 0 0 1;r b c 2 2711", "4;1 1 1 3 7 5 0 0 0 1;r b c 2 x"] {
+        for bad in ["", "0", "5;1 1 1 3 7 5 0 0 0 1", "4;", "4;1 1 1 3", "4;1 1 1 3 7 5 0 0 0", "4;1 1 1 3 7 5 0 0 0 1 b", "4;1 1 1 4 7 5 0 0 0 1", "4;0 1 1 3 7 5 0 0 0 1", "4;1 1 1 3 7 5 0 0 100000000 1", "4;1 1 1 3 7 5 0 0 0 1;x", "4;1 1 1 3 7 5 0 0 0 1;r b c 2", "4;1 1 1 3 7 5 0 0 0 1;r b c 6 0", "4;1 1 1 3 7 5 0 0 0 1;r b c 2 2711", "4;1 1 1 3 7 5 0 0 0 1;r b c 2 x"] {
             assert!(read(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn what_version_3_left_is_taken_over_as_version_4() {
+        let now = Instant::now();
+        let left = vec![
+            Look { open: 0, peds: vec![(ped(11), now)], ..look(1) },
+            Look { open: 2, peds: vec![], key: u64::MAX, at: [-1.5, 0.1, 30.0], ..look(2) },
+        ];
+        // Version 3 was version 4 with nobody being taken away.
+        let three = write(&left, &[]).unwrap().replacen('4', "3", 1);
+        assert!(three.starts_with("3;"));
+        let (mut looks, retiring) = read(&three).unwrap();
+        looks.iter_mut().flat_map(|l| &mut l.peds).for_each(|p| p.1 = now);
+        assert_eq!((looks, retiring), (left, vec![]));
+        // It wrote no `r` lines: one that has them is not version 3.
+        assert!(read("3;1 1 1 3 7 5 0 0 0 1;r b c 2 2710").is_none());
+        // Taken over, it is handed on as version 4.
+        let (taken, kept) = take_over(&three);
+        assert_eq!((taken.len(), taken[0].0, kept), (1, "3", None));
+        assert!(write(&taken[0].1, &[]).unwrap().starts_with("4;"));
+    }
+
+    #[test]
+    fn what_versions_1_and_2_left_is_taken_over() {
+        let worn = |l: &Look| (l.made.name[0], l.open, l.peds.iter().map(|p| p.0).collect::<Vec<_>>());
+        // Worn by a ped; given up on (version 2 with its model and place); in
+        // flight, with the people there before.
+        let (two, _) = read("2;1 1 1 3 w b c;2 2 1 3 n 5 0 0 41f00000;3 3 1 3 a 5 0 0 41f00000 d e").unwrap();
+        assert_eq!(two.iter().map(worn).collect::<Vec<_>>(), [(1, 0, vec![Guid { low: 11, high: 12 }]), (2, 1, vec![]), (3, 1, vec![])]);
+        assert!(two.iter().all(|l| l.key == 0), "nobody asks for these again");
+        assert_eq!((two[1].model, two[1].at, two[2].model), (5, [0.0, 0.0, 30.0], 5));
+        let (one, _) = read("1;1 1 1 3 w b c;2 2 1 3 n;3 3 1 3 a 5 0 0 41f00000").unwrap();
+        assert_eq!(one.iter().map(worn).collect::<Vec<_>>(), [(1, 0, vec![Guid { low: 11, high: 12 }]), (2, 1, vec![]), (3, 1, vec![])]);
+        // A look of version 1 given up on has no place: it holds no spot.
+        let shop = Shop { looks: one, ..Shop::default() };
+        assert!(shop.looks[1].at.iter().all(|v| v.is_nan()));
+        assert_eq!(shop.full([0.0; 3]), None);
+        for bad in ["1;1 1 1 3 n 5 0 0 0", "2;1 1 1 3 n", "2;1 1 1 3 w b", "2;1 1 1 3 a 5 0 0 0 d", "2;1 1 1 3 x", "2;0 1 1 3 w b c"] {
+            assert!(read(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn what_can_not_be_read_is_kept_not_taken_and_handed_on() {
+        let ours = write(&[look(1)], &[]).unwrap();
+        // Of an unknown version: nothing taken, all of it kept as it was.
+        let (taken, kept) = take_over("9;what a later FasterMP wrote");
+        assert!(taken.is_empty());
+        assert_eq!(kept.as_deref(), Some("9;what a later FasterMP wrote"));
+        // Beside one that can be read: that one is taken, the other kept.
+        let left = format!("9;x\n{ours}\n4;broken");
+        let (taken, kept) = take_over(&left);
+        assert_eq!((taken.len(), taken[0].1.len()), (1, 1));
+        assert_eq!(kept.as_deref(), Some("9;x\n4;broken"));
+        // At unload it is left again, before this one's looks.
+        let (text, dropped) = hand_on(kept.as_deref(), ours.clone());
+        assert_eq!((text, dropped), (format!("9;x\n4;broken\n{ours}"), false));
+        assert_eq!(hand_on(None, ours.clone()), (ours.clone(), false));
+        // Only if both don't fit is it dropped (and the log says so): ours
+        // can be read.
+        let long = "9;".to_owned() + &"x".repeat(MOST_LEFT);
+        assert_eq!(hand_on(Some(&long), ours.clone()), (ours, true));
     }
 }
