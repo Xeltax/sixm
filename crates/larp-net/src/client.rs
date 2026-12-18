@@ -909,7 +909,8 @@ impl Client {
         )
     }
 
-    /// A bot always asks for held items; the server decides. It plays no voice or radio and cannot accept invitations.
+    /// A bot always asks for held items; the server decides. It plays no voice or radio, cannot accept
+    /// invitations and shows no props on players.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
         Self::connect_by(
             addr,
@@ -927,7 +928,8 @@ impl Client {
                         | crate::world::COMPACT_VOICE
                         | crate::world::STATION_AUDIO
                         | crate::world::GESTURES
-                        | crate::world::GRAPPLE,
+                        | crate::world::GRAPPLE
+                        | crate::world::ATTACHED_PROPS,
                 ),
             },
             Ways::usual(),
