@@ -10,13 +10,15 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
 
 - **Can:** change the position and the normal of every corner, and which corners make each
   triangle. A shape can have **any number of corners and triangles**, more or fewer than the
-  stock part (up to about 65,000 each per part, and the 2 MiB file limit), and **as large as you
+  stock part (up to about 65,000 each per part, and the 16 MiB limit per resource), and **as large as you
   like** (within 1000 m of the part's origin).
   - When the game's table for the part can be found, the shape goes in **grown**. FasterMP
     makes whole blocks of its own, with clusters of its own, and the game copies them into memory
     it allocates and frees itself. `models` then shows `grown <n> corners <n> triangles` for the
     part.
-    A grown part that leaves the stock part's box gets a box of its own.
+    A grown part that leaves the stock part's box gets a box of its own, and the model's
+    culling boxes and spheres are grown to hold it (before each map object is made, and every
+    half second for copies the game places itself), so it isn't hidden while it's in view.
   - Otherwise it is fitted into the stock part in place, as before: at most as many corners and
     triangles as the stock part, inside its box, and each triangle inside one stock cluster.
   - `models grow off` turns growing off for later loads (`models grow on` brings it back).
@@ -83,14 +85,17 @@ A model file is the list entry from step 2 plus your shape, as JSON:
 
 - `corners` holds each corner's position and unit normal. `low`/`high` is the stock part's box (from `models watch`); corners may go outside it (the part then goes in grown). `faces` lists
   three corner numbers per triangle.
-- Limits: up to 8 files and 2 MiB per resource, and 64 parts per file. A part can have more
+- Limits: up to 16 files and 16 MiB per resource (games from before this get the resource without its models when they are over 8 files or 2 MiB; its scripts and pages still run), and 64 parts per file. A part can have more
   corners and triangles than the stock part when it goes in grown (see above).
 - The server checks every file before the resource starts, and every player's game checks it
   again.
 - Players get it when they join, from the first load on. It stops when the resource stops or the
   player leaves. A player can turn it off with `models server off` (back on with
   `models server on`). While the server's models are on, the player's own `models on` waits.
-- If two resources change the same stock part, the first one to start keeps it.
+- If two resources change the same stock part, the one first by name keeps it (in every game the
+  same, whatever order they started in).
+- At most 64 running resources may have models: the server starts no more (its console says
+  why). A game reads them off its main thread and takes the same ones as every other game.
 
 Tested in the game: a resource on a local server turned six kiosks into diamonds for a player
 with no files of their own.
@@ -100,8 +105,9 @@ with no files of their own.
 There are no new model names yet, but a stock model can carry your shape: a **donor**. With
 [map files](maps.md) and a model file in the same resource:
 
-1. **Pick a donor** that is rarely seen in the world, with a box your shape fits in (its corner
-   and triangle counts don't matter when the part goes in grown). `models watch` shows each part's corner count and box.
+1. **Pick a donor** that is rarely seen in the world (its corner and triangle counts and its box
+   don't matter when the part goes in grown; a donor of about your shape's size keeps collision
+   close). `models watch` shows each part's corner count and box.
    Every copy of the donor in the game gets your shape, so a rare one is best.
 2. **Give it your shape:** a `models/*.model.json` file for the donor's part (above).
 3. **Place it:** `objects` entries with the donor's key in a map file. Each one shows your shape.

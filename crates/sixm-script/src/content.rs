@@ -8,10 +8,15 @@ use std::collections::BTreeMap;
 pub const INDEX: &str = ".sixm-content-v1";
 /// Map files: at most this many and this many bytes per resource.
 pub const MAX_MAPS: usize = 16;
-pub const MAX_MAP_BYTES: usize = 512 * 1024;
+pub const MAX_MAP_BYTES: usize = 4 * 1024 * 1024;
+/// Map entries (objects and hides) per resource.
+pub const MAX_MAP_ENTRIES: usize = 32_768;
 /// Model files: at most this many and this many bytes per resource.
-pub const MAX_MODELS: usize = 8;
-pub const MAX_MODEL_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_MODELS: usize = 16;
+/// The most resources with models that run at once: the server starts no more, and a game takes
+/// no more (the same ones in every game: it goes by what started and stopped, not by timing).
+pub const MAX_MODEL_RESOURCES: usize = 64;
+pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
