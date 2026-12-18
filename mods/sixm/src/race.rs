@@ -41,13 +41,18 @@ const STYLE_OBJECTIVE: u32 = 0x1857_A152;
 /// the sprite gives the icon, and on the objective style it turns pink.
 const STYLE_RACE: u32 = 0xC277_C3A0;
 const SPRITE_RACE: u32 = 0x7FEC_961B;
-/// `blip_style_store`: the style the game gives its own shops, and the one a
-/// script's icon is put on. Seen in the game with five icons, 2026-12-16.
-const STYLE_STORE: u32 = 0xFF09_764C;
+/// `blip_style_store_priority`: the style a script's icon is put on, the one the
+/// game gives its clothes, barber, tattoo and electronics shops. It is
+/// `blip_style_store` (`0xFF09764C`, its gas stations and bars) with a few
+/// settings of its own: on the big map as it opens, those keep their icon on a white pin
+/// where `blip_style_store` draws a plain square until you zoom in. Fully
+/// zoomed out the game hides both, as it does its own shops. Seen in build
+/// 1.0.2.1, 2026-12-18.
+const STYLE_ICON: u32 = 0xB10E_6543;
 /// The game's own styles that, put on a script's mark as a modifier after its
 /// sprite, change only its colour: the icon stays. For an icon on a pin, these
 /// colour the pin (the icon black; white on the black one). White is what
-/// [`STYLE_STORE`] gives already, so it needs none. Seen on the map in build
+/// [`STYLE_ICON`] gives already, so it needs none. Seen on the map in build
 /// 1.0.2.1, 2026-12-17, as are [`ICON_COLOURS`].
 const PIN_COLOURS: [(&str, Option<u32>); 9] = [
     ("white", None),
@@ -61,7 +66,7 @@ const PIN_COLOURS: [(&str, Option<u32>); 9] = [
     ("yellow", Some(0x2302_EB23)),
 ];
 /// The same for an icon without a pin. The game multiplies the picture by the
-/// style's colour: black on [`STYLE_STORE`], its own colours in white. On a
+/// style's colour: black on [`STYLE_ICON`], its own colours in white. On a
 /// pin these colour the icon like the pin, so it can't be seen: two lists, two
 /// names for scripts.
 const ICON_COLOURS: [(&str, Option<u32>); 9] = [
@@ -306,7 +311,7 @@ impl Mark {
         self.icon.or(self.kind.sprite())
     }
     fn style(&self) -> u32 {
-        if self.icon.is_some() { STYLE_STORE } else { self.kind.style() }
+        if self.icon.is_some() { STYLE_ICON } else { self.kind.style() }
     }
 
     /// The mark in the colour a script asked for: `colour` its pin's,
@@ -1484,7 +1489,11 @@ mod tests {
         let named = place(Some("Blip_Garage")).unwrap().icon;
         assert_eq!(named, Some(crate::script_markers::joaat("blip_garage")));
         assert_eq!(place(Some("0x7FEC961B")).unwrap().sprite(), Some(SPRITE_RACE));
-        assert_eq!((p.style(), place(Some("0x12")).unwrap().style()), (STYLE_RACE, STYLE_STORE));
+        assert_eq!((p.style(), place(Some("0x12")).unwrap().style()), (STYLE_RACE, STYLE_ICON));
+        // An icon goes on the game's clothes-shop style, which keeps it as the big map
+        // opens; `blip_style_store` drew a plain square there.
+        assert_eq!(STYLE_ICON, crate::script_markers::joaat("blip_style_store_priority"));
+        assert_ne!(STYLE_ICON, crate::script_markers::joaat("blip_style_store"));
         for bad in ["", "0x", "0x0", "0x123456789", "0xZZ", "two words", "caf\u{e9}", &"a".repeat(65)] {
             assert!(place(Some(bad)).is_err(), "{bad:?}");
         }
