@@ -4,7 +4,8 @@
 //!
 //! The corner block keeps the stock header (its transform, so the same box) with three planes:
 //! packed positions, octahedral normals and the surface word, which each corner takes from the
-//! stock corner nearest to it. The triangle block is the stock form: a header of counts, one
+//! stock corner nearest to it; a stock part with two texture planes keeps them too, each corner
+//! taking its nearest stock corner's. The triangle block is the stock form: a header of counts, one
 //! 16-byte head per cluster (at most 126 corners and 76 triangles), a word per triangle with the
 //! cluster in its top bits, then an identity remap.
 #![forbid(unsafe_code)]
@@ -33,6 +34,9 @@ pub(super) struct Plan {
     /// Corners and triangles of each cluster, in order.
     clusters: Vec<(usize, usize)>,
     faces: Vec<[u8; 3]>,
+    /// The part's collision boxes (lod 0 only, else none), made here with the plan, off the
+    /// game's thread ([`super::collision::pieces`]).
+    pub(super) pieces: std::sync::Arc<Vec<super::collision::Piece>>,
 }
 
 impl Plan {
@@ -207,6 +211,9 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
         plan.close(first, faces);
     }
     plan.check()?;
+    if p.target.lod == 0 {
+        plan.pieces = std::sync::Arc::new(super::collision::pieces(&super::swaps::triangles_of(p)));
+    }
     Ok(plan)
 }
 
@@ -214,9 +221,13 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
 /// box, three planes, at least as long as the stock block.
 pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Stock) -> R<Vec<u8>> {
     let (n0, formats) = layout(stock)?;
-    if formats != [0x42, 0x26, 0x21, 0, 0] {
-        return Err("the stock part has more planes than corners, normals and surface");
-    }
+    // Corners, normals and surface; or those and two texture planes (4 bytes a corner each),
+    // which each corner of ours takes from the stock corner nearest it, as it does its surface.
+    let textured = match formats {
+        [0x42, 0x26, 0x21, 0, 0] => false,
+        [0x42, 0x26, 0x21, 0x28, 0x28] => true,
+        _ => return Err("the stock part has planes a grown part can't take"),
+    };
     let n = plan.slots.len();
     if n < n0 {
         return Err("fewer corners than the stock part");
@@ -225,7 +236,8 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
     let stock_word = |plane: usize, i: usize| word(stock, plane + 4 * i);
     let mut out = stock[..128].to_vec();
     let d = |at: usize, format: u32| ((at as u32) << 7) | format;
-    for (k, w) in [d(128, 0x42), d(128 + 12 * n, 0x26), d(128 + 8 * n, 0x21), 0, 0, 0, 0, 0].into_iter().enumerate() {
+    let (t3, t4) = if textured { (d(128 + 16 * n, 0x28), d(128 + 20 * n, 0x28)) } else { (0, 0) };
+    for (k, w) in [d(128, 0x42), d(128 + 12 * n, 0x26), d(128 + 8 * n, 0x21), t3, t4, 0, 0, 0].into_iter().enumerate() {
         out[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
     }
     // The stock box and transform when every corner fits them, else a transform of our own over
@@ -272,11 +284,13 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
             })
             .collect(),
     );
-    out.resize(128 + 16 * n, 0);
-    // Each part corner once: its code, normal word and surface word.
-    let mut done: HashMap<u32, (u64, u32, u32)> = HashMap::new();
+    let (stock_t3, stock_t4) = if textured { ((word(stock, 12)? >> 7) as usize, (word(stock, 16)? >> 7) as usize) } else { (0, 0) };
+    out.resize(128 + if textured { 24 } else { 16 } * n, 0);
+    // Each part corner once: its code, normal word and surface word, and its stock corner's
+    // texture words.
+    let mut done: HashMap<u32, (u64, u32, u32, usize)> = HashMap::new();
     for (slot, &i) in plan.slots.iter().enumerate() {
-        let (packed, normal, surface) = match done.get(&i) {
+        let (packed, normal, surface, closest) = match done.get(&i) {
             Some(&v) => v,
             None => {
                 let c = &p.corners[i as usize];
@@ -286,7 +300,7 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
                 // facing most nearly the same way.
                 let facing = by_facing.nearest([(o & 1023) as f32, (o >> 10 & 1023) as f32], Metric::Steps);
                 let closest = by_place.nearest(c.position, Metric::Squared);
-                let v = (packed, stock_word(stock_normals, facing)? & !0xfffff | o, stock_word(stock_surface, closest)?);
+                let v = (packed, stock_word(stock_normals, facing)? & !0xfffff | o, stock_word(stock_surface, closest)?, closest);
                 done.insert(i, v);
                 v
             }
@@ -295,6 +309,12 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
         let (nw, sw) = (128 + 8 * n + 4 * slot, 128 + 12 * n + 4 * slot);
         out[nw..nw + 4].copy_from_slice(&normal.to_le_bytes());
         out[sw..sw + 4].copy_from_slice(&surface.to_le_bytes());
+        if textured {
+            for (k, plane) in [stock_t3, stock_t4].into_iter().enumerate() {
+                let at = 128 + (16 + 4 * k) * n + 4 * slot;
+                out[at..at + 4].copy_from_slice(&stock_word(plane, closest)?.to_le_bytes());
+            }
+        }
     }
     if out.len() < stock.len() {
         out.resize(stock.len(), 0);
@@ -502,6 +522,56 @@ mod tests {
         }
         b
     }
+    /// As [`stock_corners`] with two texture planes, corner `i` at x = i/(n-1) and texture
+    /// words of its own.
+    fn textured_stock(n: usize) -> Vec<u8> {
+        let mut b = vec![0u8; 128 + 24 * n];
+        let d = |at: usize, f: u32| ((at as u32) << 7) | f;
+        for (k, w) in [d(128, 0x42), d(128 + 12 * n, 0x26), d(128 + 8 * n, 0x21), d(128 + 16 * n, 0x28), d(128 + 20 * n, 0x28)]
+            .into_iter()
+            .enumerate()
+        {
+            b[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for j in 0..3 {
+            b[96 + 4 * j..100 + 4 * j].copy_from_slice(&0f32.to_bits().to_le_bytes());
+            b[112 + 4 * j..116 + 4 * j].copy_from_slice(&0.001f32.to_bits().to_le_bytes());
+        }
+        let put = |b: &mut Vec<u8>, at: usize, w: u32| b[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        for i in 0..n {
+            let steps = (i * 1000 / (n - 1)) as u64;
+            b[128 + 8 * i..136 + 8 * i].copy_from_slice(&(steps << 48).to_le_bytes());
+            put(&mut b, 128 + 8 * n + 4 * i, 0x9000_0000);
+            put(&mut b, 128 + 12 * n + 4 * i, 0xff00_ffff);
+            put(&mut b, 128 + 16 * n + 4 * i, 0x3000_0000 | i as u32);
+            put(&mut b, 128 + 20 * n + 4 * i, 0x4000_0000 | i as u32);
+        }
+        b
+    }
+
+    #[test]
+    fn a_part_with_texture_planes_grows_and_keeps_its_nearest_texture() {
+        let n = 8;
+        let stock = textured_stock(n);
+        let p = grid(10);
+        let plan = plan(&p).unwrap();
+        let out = corners(&plan, &p, &stock, box_stock()).unwrap();
+        let m = plan.slots.len();
+        assert!(m > n);
+        assert_eq!(layout(&out).unwrap(), (m, [0x42, 0x26, 0x21, 0x28, 0x28]));
+        let xs: Vec<f32> = (0..n).map(|i| 0.001 * (i * 1000 / (n - 1)) as f32).collect();
+        for (slot, &c) in plan.slots.iter().enumerate() {
+            let x = p.corners[c as usize].position[0];
+            let near = (0..n).fold(0, |b, j| if (xs[j] - x).abs() < (xs[b] - x).abs() { j } else { b }) as u32;
+            assert_eq!(word(&out, 128 + 16 * m + 4 * slot).unwrap(), 0x3000_0000 | near, "slot {slot}");
+            assert_eq!(word(&out, 128 + 20 * m + 4 * slot).unwrap(), 0x4000_0000 | near, "slot {slot}");
+        }
+        // Texture planes of another kind: refused, the part stays stock.
+        let mut other = stock.clone();
+        other[12..16].copy_from_slice(&(((128 + 16 * n as u32) << 7) | 0x42).to_le_bytes());
+        assert!(corners(&plan, &p, &other, box_stock()).is_err());
+    }
+
     fn stock_triangles(n: u32) -> Vec<u8> {
         let mut b = Vec::new();
         for w in [0x8000_0001u32, 1, n, 0x1234_0000 | 3, 0, 0xAAAA, 0xBBBB, 0x0002_0100] {

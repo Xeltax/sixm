@@ -4,6 +4,7 @@
 mod commands;
 mod fit;
 mod bounds;
+mod collision;
 mod format;
 mod grow;
 mod hook;
@@ -492,13 +493,15 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} {:?} {}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} {}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
                     _ => "off",
                 },
                 s.observing,
+                if collision::ON.load(Relaxed) { "on" } else { "off" },
+                collision::count(),
                 hook::counts(),
                 s.active.as_ref().map(|x| x.status()).unwrap_or_default(),
                 served(&s)
@@ -518,6 +521,10 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
+        Command::Collision(on) => {
+            collision::ON.store(on, Release);
+            return Ok(format!("collision from shapes {} for models not done yet", if on { "on" } else { "off" }));
+        }
         Command::Grow(on) => {
             hook::GROW_ON.store(on, Release);
             return Ok(format!(
@@ -678,13 +685,77 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
 }
 
 /// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
-pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) {
-    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return };
+/// Whether the model has grown parts (its collision then comes from their shape).
+pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
+    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return false };
     let shapes = a.shapes();
     if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
         let f = bounds::fit(base, key, &shapes);
         if f.info_grew || f.drawable_grew || f.buffer_grew {
             m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
+        }
+        // Its shape made solid, before its first object (objects made before keep none).
+        if f.drawable != 0 && !f.pieces.is_empty() {
+            match collision::install(base, key, f.info, f.drawable, &f.pieces) {
+                Ok(what) => m.log(&format!("models: {key:016x} collision from its shape: {what}")),
+                Err("off" | "done") => {}
+                Err(why) => m.log(&format!("models: {key:016x} {why}")),
+            }
+        }
+        return f.parts > 0;
+    }
+    false
+}
+
+/// A stock model a map file places solid gets collision from its own parts' boxes before each of
+/// its objects is made ([`bounds::stock_pieces`]): placed objects have none otherwise. A grown model
+/// got its own from its shape in [`fit_model`] (never call this for one: other boxes would replace
+/// its shape's), and one with collision of its own keeps it.
+///
+/// [`collision::install`] decides each time from what is on the model now (its bound, its
+/// archetype and our flags, under the native lock): done, put on again after a reload, retried
+/// after a failed maker, or refused. Only the boxes are kept here, per model: a stock model's own
+/// boxes don't change, and they are read once (a bounded walk; nothing is sampled or built on the
+/// game's thread). Each outcome is logged when it differs from the model's last one.
+pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
+    static BOXES: Mutex<Vec<(u64, Arc<Vec<collision::Piece>>)>> = Mutex::new(Vec::new());
+    static SAID: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+    if !collision::ON.load(Relaxed) {
+        return;
+    }
+    let Some(base) = crate::pool::title_at_hand() else { return };
+    let (info, drawable) = bounds::stock_drawable(base, key);
+    if drawable == 0 {
+        return;
+    }
+    let known = BOXES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == key).map(|b| b.1.clone());
+    let pieces = match known {
+        Some(p) => p,
+        None => {
+            // None found (parts not in yet): looked for again at its next object.
+            let p = Arc::new(bounds::stock_pieces(drawable));
+            if p.is_empty() {
+                return;
+            }
+            BOXES.lock().unwrap_or_else(|e| e.into_inner()).push((key, p.clone()));
+            p
+        }
+    };
+    let said = match collision::install(base, key, info, drawable, &pieces) {
+        Ok(what) => format!("collision from its stock boxes: {what}"),
+        Err("off" | "done") => return,
+        Err(why) => why.to_string(),
+    };
+    let mut last = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    match last.iter_mut().find(|l| l.0 == key) {
+        Some(l) if l.1 == said => {}
+        Some(l) => {
+            l.1 = said.clone();
+            m.log(&format!("models: {key:016x} {said}"));
+        }
+        None => {
+            last.push((key, said.clone()));
+            m.log(&format!("models: {key:016x} {said}"));
         }
     }
 }

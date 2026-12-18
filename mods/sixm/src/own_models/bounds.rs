@@ -26,6 +26,8 @@ pub(super) struct Shape {
     pub head: Vec<u8>,
     pub low: [f32; 3],
     pub high: [f32; 3],
+    /// Its collision: convex boxes from the part's lod-0 triangles (none for other lods).
+    pub pieces: std::sync::Arc<Vec<super::collision::Piece>>,
 }
 
 impl Shape {
@@ -33,7 +35,7 @@ impl Shape {
     pub(super) fn of(block: &[u8]) -> Option<Shape> {
         let (n, _) = layout(block).ok()?;
         let (low, high) = bounds(block, n)?;
-        Some(Shape { len: block.len(), head: block.get(..128)?.to_vec(), low, high })
+        Some(Shape { len: block.len(), head: block.get(..128)?.to_vec(), low, high, pieces: Default::default() })
     }
 }
 
@@ -155,6 +157,100 @@ fn shape_at(v: usize, shapes: &[Shape]) -> Option<&Shape> {
     })
 }
 
+/// A stock model's info and loaded drawable (0, 0 when it isn't found or loaded): a few reads.
+pub(super) fn stock_drawable(base: usize, key: u64) -> (usize, usize) {
+    let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return (0, 0) };
+    (info, drawable(base, info).unwrap_or(0))
+}
+
+/// The box at `at` (min at +0, max at +0x10) as a collision piece, thickened where flat: only a
+/// title's box with some size, every corner finite and within reach. No allocation.
+fn piece_at(at: usize) -> Option<super::collision::Piece> {
+    let lane = |o: usize| get::<f32>(at + o).filter(|v| v.is_finite() && v.abs() <= super::format::MOST_REACH);
+    let low = [lane(0)?, lane(4)?, lane(8)?];
+    let high = [lane(0x10)?, lane(0x14)?, lane(0x18)?];
+    ((0..3).all(|a| low[a] <= high[a]) && (0..3).any(|a| low[a] < high[a]))
+        .then(|| super::collision::thick(super::collision::Piece { low, high }))
+}
+
+/// At most this many part slots are looked at in one model's walk.
+const MOST_PROBES: usize = 4096;
+
+/// A stock model placed solid by a map file: collision pieces from drawable `d`'s own boxes. Its
+/// drawable carries no bound (see [`super::collision`]) and its triangles are gone once it has
+/// loaded, but each finest-level part's corner buffer keeps its box (+50/+60, in the model's own
+/// space): one piece per part, the same box once. More boxes than [`MOST_PIECES`] are merged
+/// (neighbours into one box around them) until they fit, so every part stays covered. The
+/// drawable's own box (+30/+40) when no part has one, or when the walk runs past
+/// [`MOST_PROBES`] part slots before its end: one box around all of it, never parts left open.
+///
+/// [`MOST_PIECES`]: super::collision::MOST_PIECES
+pub(super) fn stock_pieces(d: usize) -> Vec<super::collision::Piece> {
+    use super::collision::MOST_PIECES;
+    let mut out = Vec::new();
+    let mut probes = 0;
+    let mut whole = true;
+    if let Some(list) = ptr(d + 0x50)
+        && let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8))
+    {
+        'walk: for i in 0..usize::from(count).min(64) {
+            let Some(model) = ptr(models + 8 * i) else { continue };
+            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { continue };
+            for j in 0..usize::from(n).min(256) {
+                probes += 1;
+                if probes > MOST_PROBES {
+                    whole = false;
+                    break 'walk;
+                }
+                let Some(p) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)).and_then(|v| piece_at(v + 0x50)) else { continue };
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    if out.is_empty() || !whole {
+        return piece_at(d + 0x30).into_iter().collect();
+    }
+    if out.len() > MOST_PIECES {
+        out = merged(out, MOST_PIECES);
+    }
+    out
+}
+
+/// `pieces` in at most `most` boxes, each around the pieces whose centres share a cell of a grid
+/// made coarser until they fit: every piece stays inside one.
+fn merged(pieces: Vec<super::collision::Piece>, most: usize) -> Vec<super::collision::Piece> {
+    use super::collision::Piece;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for p in &pieces {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p.low[a]);
+            hi[a] = hi[a].max(p.high[a]);
+        }
+    }
+    let longest = (0..3).map(|a| hi[a] - lo[a]).fold(0f32, f32::max).max(1e-3);
+    let mut cell = longest / (most as f32).cbrt();
+    loop {
+        let mut cells: std::collections::BTreeMap<[i64; 3], Piece> = Default::default();
+        for p in &pieces {
+            let at = [0, 1, 2].map(|a| (((p.low[a] + p.high[a]) / 2. - lo[a]) / cell).floor() as i64);
+            cells.entry(at)
+                .and_modify(|c| {
+                    for a in 0..3 {
+                        c.low[a] = c.low[a].min(p.low[a]);
+                        c.high[a] = c.high[a].max(p.high[a]);
+                    }
+                })
+                .or_insert(*p);
+        }
+        if cells.len() <= most || cell > longest * 2. {
+            return cells.into_values().take(most.max(1)).collect();
+        }
+        cell *= 1.25;
+    }
+}
+
 /// What [`fit`] did for one model.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Fitted {
@@ -166,6 +262,11 @@ pub(super) struct Fitted {
     pub drawable_grew: bool,
     /// A grown part's corner buffer box grew (each time it loads).
     pub buffer_grew: bool,
+    /// The model info and drawable walked (0 if not found).
+    pub info: usize,
+    pub drawable: usize,
+    /// The collision pieces of its grown parts, each part once.
+    pub pieces: Vec<super::collision::Piece>,
 }
 
 /// Grows the boxes of model `key` around the grown parts in its drawable.
@@ -173,6 +274,8 @@ pub(super) fn fit(base: usize, key: u64, shapes: &[Shape]) -> Fitted {
     let mut out = Fitted::default();
     let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return out };
     let Some(d) = drawable(base, info) else { return out };
+    (out.info, out.drawable) = (info, d);
+    let mut solid: Vec<&std::sync::Arc<Vec<super::collision::Piece>>> = Vec::new();
     let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
     for level in 0..4 {
         let Some(list) = ptr(d + 0x50 + 8 * level) else { continue };
@@ -185,6 +288,10 @@ pub(super) fn fit(base: usize, key: u64, shapes: &[Shape]) -> Fitted {
                 let Some(v) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)) else { continue };
                 let Some(s) = shape_at(v, shapes) else { continue };
                 out.parts += 1;
+                if !s.pieces.is_empty() && !solid.iter().any(|p| std::sync::Arc::ptr_eq(p, &s.pieces)) {
+                    solid.push(&s.pieces);
+                    out.pieces.extend(s.pieces.iter().copied());
+                }
                 // The corner buffer's own box, min at +50 and max at +60.
                 if grow_box(v + 0x50, s.low, s.high) == Some(true) {
                     out.buffer_grew = true;
@@ -219,6 +326,94 @@ pub(super) fn fit(base: usize, key: u64, shapes: &[Shape]) -> Fitted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Memory laid out as a loaded drawable: +30 its box, +50 its finest level's model list;
+    /// each model's parts, each part's corner buffer with its box at +50.
+    struct Fake(Vec<Vec<u8>>);
+    impl Fake {
+        fn block(&mut self, n: usize) -> usize {
+            self.0.push(vec![0u8; n]);
+            self.0.last().unwrap().as_ptr() as usize
+        }
+        fn put<T: Copy>(at: usize, v: T) {
+            // SAFETY: inside a block this test made.
+            unsafe { (at as *mut T).write_unaligned(v) }
+        }
+        fn boxed(at: usize, low: [f32; 3], high: [f32; 3]) {
+            for a in 0..3 {
+                Self::put(at + 4 * a, low[a]);
+                Self::put(at + 0x10 + 4 * a, high[a]);
+            }
+        }
+        /// A drawable with these models, each a list of part boxes.
+        fn drawable(&mut self, own: Option<([f32; 3], [f32; 3])>, models: &[Vec<([f32; 3], [f32; 3])>]) -> usize {
+            let d = self.block(0x60);
+            if let Some((lo, hi)) = own {
+                Self::boxed(d + 0x30, lo, hi);
+            }
+            let list = self.block(0x10);
+            let array = self.block(8 * models.len().max(1));
+            Self::put(d + 0x50, list);
+            Self::put(list, array);
+            Self::put(list + 8, models.len() as u16);
+            for (i, parts) in models.iter().enumerate() {
+                let model = self.block(0x40);
+                let slots = self.block(8 * parts.len().max(1));
+                Self::put(array + 8 * i, model);
+                Self::put(model + 8, slots);
+                Self::put(model + 0x36, parts.len() as u16);
+                for (j, (lo, hi)) in parts.iter().enumerate() {
+                    let (part, buffer) = (self.block(0x10), self.block(0x70));
+                    Self::put(slots + 8 * j, part);
+                    Self::put(part + 8, buffer);
+                    Self::boxed(buffer + 0x50, *lo, *hi);
+                }
+            }
+            d
+        }
+    }
+
+    #[test]
+    fn stock_pieces_from_part_boxes() {
+        let mut f = Fake(Vec::new());
+        let a = ([-0.5, -0.5, 0.], [0.5, 0.5, 2.]);
+        let b = ([-1., -0.2, 0.], [1., 0.2, 0.]);
+        // The same box in two models counts once; a flat one is thickened; nothing finite is skipped.
+        let d = f.drawable(Some(([-9.; 3], [9.; 3])), &[vec![a, b], vec![a, ([f32::NAN; 3], [1.; 3])]]);
+        let p = stock_pieces(d);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0].low, p[0].high), a);
+        assert!(p[1].high[2] > p[1].low[2]);
+        // No part box: the drawable's own.
+        let d = f.drawable(Some(([-1., -2., 0.], [1., 2., 3.])), &[vec![([0.; 3], [0.; 3])]]);
+        assert_eq!(stock_pieces(d).iter().map(|p| (p.low, p.high)).collect::<Vec<_>>(), [([-1., -2., 0.], [1., 2., 3.])]);
+        // Nothing at all: no pieces.
+        assert!(stock_pieces(f.drawable(None, &[])).is_empty());
+    }
+
+    #[test]
+    fn stock_pieces_over_the_cap_are_merged_and_cover_every_part() {
+        use super::super::collision::MOST_PIECES;
+        let mut f = Fake(Vec::new());
+        let parts = |m: usize| (0..256).map(|j| ([m as f32, j as f32 * 0.1, 0.], [m as f32 + 0.5, j as f32 * 0.1 + 0.05, 1.])).collect::<Vec<_>>();
+        // Three models of 256 distinct boxes: 768, merged to fit, none left open.
+        let all: Vec<_> = (0..3).flat_map(parts).collect();
+        let d = f.drawable(None, &[parts(0), parts(1), parts(2)]);
+        let p = stock_pieces(d);
+        assert!(!p.is_empty() && p.len() <= MOST_PIECES, "{}", p.len());
+        for (lo, hi) in all {
+            assert!(p.iter().any(|q| (0..3).all(|a| q.low[a] <= lo[a] && q.high[a] >= hi[a])), "{lo:?} not covered");
+        }
+    }
+
+    #[test]
+    fn stock_pieces_past_the_probe_budget_take_the_whole_box() {
+        let mut f = Fake(Vec::new());
+        let model = (0..256).map(|j| ([0., j as f32, 0.], [0.5, j as f32 + 0.5, 1.])).collect::<Vec<_>>();
+        // 17 models of 256 slots: past MOST_PROBES before the end, so one box around it all.
+        let d = f.drawable(Some(([-1., -1., 0.], [9., 300., 2.])), &vec![model; 17]);
+        assert_eq!(stock_pieces(d).iter().map(|p| (p.low, p.high)).collect::<Vec<_>>(), [([-1., -1., 0.], [9., 300., 2.])]);
+    }
 
     #[test]
     fn boxes_only_grow_and_spheres_follow() {
@@ -261,7 +456,7 @@ mod tests {
     #[test]
     fn a_grown_part_is_known_by_its_block() {
         let block: Vec<u8> = (0..200u8).collect();
-        let shape = Shape { len: 200, head: block[..128].to_vec(), low: [0.; 3], high: [1.; 3] };
+        let shape = Shape { len: 200, head: block[..128].to_vec(), low: [0.; 3], high: [1.; 3], pieces: Default::default() };
         // A buffer of the game's: count, stride, then where its bytes are.
         let mut buffer = [0u8; 0x20];
         buffer[8..12].copy_from_slice(&50u32.to_le_bytes());
@@ -273,7 +468,7 @@ mod tests {
         buffer[0x18..0x20].copy_from_slice(&(other.as_ptr() as usize).to_le_bytes());
         assert!(shape_at(buffer.as_ptr() as usize, &shapes).is_none());
         // Two parts grown to the same length: each buffer is known as its own, whichever is first.
-        let second = Shape { len: 200, head: other[..128].to_vec(), low: [2.; 3], high: [3.; 3] };
+        let second = Shape { len: 200, head: other[..128].to_vec(), low: [2.; 3], high: [3.; 3], pieces: Default::default() };
         let both = [shapes[0].clone(), second];
         assert_eq!(shape_at(buffer.as_ptr() as usize, &both).map(|s| s.low), Some([2.; 3]));
         buffer[0x18..0x20].copy_from_slice(&(block.as_ptr() as usize).to_le_bytes());
