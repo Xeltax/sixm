@@ -531,7 +531,10 @@ impl State {
             actions.push(Action::Updates(updates));
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Build {}", g.build)).color(DIM));
+            match crate::update::test_label() {
+                Some(test) => ui.label(RichText::new(format!("{test} · on build {}", g.build)).color(egui::Color32::from_rgb(255, 196, 0))),
+                None => ui.label(RichText::new(format!("Build {}", g.build)).color(DIM)),
+            };
             if ui
                 .add_enabled(g.updates, egui::Button::new("Check for updates"))
                 .clicked()

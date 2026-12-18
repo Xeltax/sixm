@@ -20,6 +20,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::*},
     },
+    time::{Duration, Instant},
 };
 use swaps::Swaps;
 use watch::Watch;
@@ -716,9 +717,13 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
 /// archetype and our flags, under the native lock): done, put on again after a reload, retried
 /// after a failed maker, or refused. Only the boxes are kept here, per model, once a walk saw the
 /// whole model or found it past a fixed limit: a stock model's own boxes and part counts don't
-/// change (a bounded walk; nothing is sampled or built on the game's thread). Each outcome is logged when it differs from the model's last one.
+/// change (a bounded walk; nothing is sampled or built on the game's thread). A walk that found
+/// parts not read yet is kept a while too ([`Retry`]), so more of the model's objects reuse its
+/// whole box instead of walking it again. Each outcome is logged when it differs from the model's
+/// last one.
 pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
     static BOXES: Mutex<Vec<(u64, Arc<Vec<collision::Piece>>)>> = Mutex::new(Vec::new());
+    static RETRY: Mutex<Retry> = Mutex::new(Retry::new());
     static SAID: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
     if !collision::ON.load(Relaxed) {
         return;
@@ -732,20 +737,33 @@ pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
     let pieces = match known {
         Some(p) => p,
         None => {
-            // Kept when the walk saw the whole model, or found it past a fixed limit (its whole
-            // box for good); else (parts not all in yet) its whole box is used now and the model
-            // walked again at its next object.
-            let (p, walk) = bounds::stock_pieces(drawable);
-            if p.is_empty() {
-                return;
+            let now = Instant::now();
+            let waiting = RETRY.lock().unwrap_or_else(|e| e.into_inner()).waiting(key, drawable, now);
+            match waiting {
+                Some(p) => p,
+                None => {
+                    // Kept when the walk saw the whole model, or found it past a fixed limit (its
+                    // whole box for good); else (parts not all in yet) its whole box is used now
+                    // and for a while, then the model is walked again.
+                    let (p, walk) = bounds::stock_pieces(drawable);
+                    let p = Arc::new(p);
+                    let mut retry = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+                    if walk == bounds::Walk::NotYet {
+                        retry.not_yet(key, drawable, p.clone(), now);
+                    } else {
+                        retry.done(key);
+                        if !p.is_empty() {
+                            BOXES.lock().unwrap_or_else(|e| e.into_inner()).push((key, p.clone()));
+                        }
+                    }
+                    p
+                }
             }
-            let p = Arc::new(p);
-            if walk != bounds::Walk::NotYet {
-                BOXES.lock().unwrap_or_else(|e| e.into_inner()).push((key, p.clone()));
-            }
-            p
         }
     };
+    if pieces.is_empty() {
+        return;
+    }
     let said = match collision::install(base, key, info, drawable, &pieces) {
         Ok(what) => format!("collision from its stock boxes: {what}"),
         Err("off" | "done") => return,
@@ -762,6 +780,79 @@ pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
             last.push((key, said.clone()));
             m.log(&format!("models: {key:016x} {said}"));
         }
+    }
+}
+
+/// Stock models whose last walk found parts not read yet: their whole box (or nothing, when they
+/// have none) stands in until their next walk is due, so a pass placing many of their objects
+/// walks them once. The wait doubles with each walk that still finds them not ready, from
+/// [`Retry::FIRST`] to [`Retry::LONGEST`]; at most [`Retry::MOST_PER_SECOND`] such walks run a
+/// second over all models. A new drawable (the model loaded again) is walked at once.
+struct Retry {
+    models: Vec<Waiting>,
+    /// When the current second of walks began, and how many ran in it.
+    second: Option<(Instant, u32)>,
+}
+
+struct Waiting {
+    key: u64,
+    drawable: usize,
+    pieces: Arc<Vec<collision::Piece>>,
+    due: Instant,
+    walks: u32,
+}
+
+impl Retry {
+    const FIRST: Duration = Duration::from_millis(500);
+    const LONGEST: Duration = Duration::from_secs(30);
+    const MOST_PER_SECOND: u32 = 4;
+    /// At most this many models wait at once; the one due soonest makes way.
+    const MOST_MODELS: usize = 512;
+
+    const fn new() -> Self {
+        Retry { models: Vec::new(), second: None }
+    }
+
+    /// The pieces to use for `key` now without walking it, or None when it should be walked.
+    fn waiting(&mut self, key: u64, drawable: usize, now: Instant) -> Option<Arc<Vec<collision::Piece>>> {
+        let w = self.models.iter().find(|w| w.key == key && w.drawable == drawable)?;
+        if now < w.due {
+            return Some(w.pieces.clone());
+        }
+        // Due: walked again, unless this second's walks are spent.
+        match &mut self.second {
+            Some((began, n)) if now.duration_since(*began) < Duration::from_secs(1) => {
+                if *n >= Self::MOST_PER_SECOND {
+                    return Some(w.pieces.clone());
+                }
+                *n += 1;
+            }
+            second => *second = Some((now, 1)),
+        }
+        None
+    }
+
+    /// `key`'s walk found parts not read yet: `pieces` stand in until its next walk.
+    fn not_yet(&mut self, key: u64, drawable: usize, pieces: Arc<Vec<collision::Piece>>, now: Instant) {
+        let walks = match self.models.iter().position(|w| w.key == key) {
+            Some(i) => {
+                let w = self.models.swap_remove(i);
+                if w.drawable == drawable { w.walks + 1 } else { 1 }
+            }
+            None => 1,
+        };
+        if self.models.len() >= Self::MOST_MODELS
+            && let Some(i) = (0..self.models.len()).min_by_key(|&i| self.models[i].due)
+        {
+            self.models.swap_remove(i);
+        }
+        let wait = Self::FIRST.saturating_mul(1 << (walks - 1).min(16)).min(Self::LONGEST);
+        self.models.push(Waiting { key, drawable, pieces, due: now + wait, walks });
+    }
+
+    /// `key` was walked whole (or found past a limit): it waits no more.
+    fn done(&mut self, key: u64) {
+        self.models.retain(|w| w.key != key);
     }
 }
 
@@ -1159,5 +1250,81 @@ mod sent_tests {
         for (from, to) in [("[0,1,2,0,0,1]", "[0,1,3000,0,0,1]"), ("[[0,1,2]]", "[[0,1,5]]"), ("\"version\":1", "\"version\":2"), (SHA, "x")] {
             assert!(super::sent(&data().replacen(from, to, 1)).is_err(), "{to}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{Duration, Instant, Retry, collision::Piece};
+    use std::sync::Arc;
+
+    fn boxes() -> Arc<Vec<Piece>> {
+        Arc::new(vec![Piece { low: [-1.; 3], high: [1.; 3] }])
+    }
+
+    #[test]
+    fn a_model_not_ready_reuses_its_box_until_its_walk_is_due() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        assert!(r.waiting(1, 0x100, t).is_none(), "never walked: walk it");
+        r.not_yet(1, 0x100, boxes(), t);
+        // Four asks in the same pass, and more before it is due: none walks.
+        for ms in [0, 0, 0, 0, 100, 499] {
+            assert_eq!(r.waiting(1, 0x100, t + Duration::from_millis(ms)), Some(boxes()), "{ms}");
+        }
+        let due = t + Retry::FIRST;
+        assert!(r.waiting(1, 0x100, due).is_none(), "due: walked again");
+        // Still not ready: twice as long, then longer, never past LONGEST.
+        r.not_yet(1, 0x100, boxes(), due);
+        assert!(r.waiting(1, 0x100, due + Retry::FIRST).is_some());
+        assert!(r.waiting(1, 0x100, due + Retry::FIRST * 2).is_none());
+        let mut at = due;
+        for _ in 0..20 {
+            r.not_yet(1, 0x100, boxes(), at);
+            at += Retry::LONGEST;
+            assert!(r.waiting(1, 0x100, at).is_none(), "never waits past LONGEST");
+        }
+    }
+
+    #[test]
+    fn a_model_read_whole_later_waits_no_more_and_a_reload_walks_at_once() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        r.not_yet(1, 0x100, boxes(), t);
+        assert!(r.waiting(1, 0x200, t).is_none(), "loaded again at another address: walk it");
+        r.not_yet(1, 0x200, boxes(), t);
+        assert_eq!(r.models[0].walks, 1, "a new drawable starts over");
+        r.done(1);
+        assert!(r.waiting(1, 0x200, t).is_none());
+        assert!(r.models.is_empty());
+    }
+
+    #[test]
+    fn nothing_to_stand_in_is_kept_too() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        r.not_yet(1, 0x100, Arc::new(Vec::new()), t);
+        assert_eq!(r.waiting(1, 0x100, t).map(|p| p.len()), Some(0), "no box yet: skipped, not walked");
+    }
+
+    #[test]
+    fn walks_again_are_budgeted_over_all_models() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        for key in 0..10 {
+            r.not_yet(key, 0x100, boxes(), t);
+        }
+        let due = t + Retry::FIRST;
+        let walked = (0..10).filter(|&k| r.waiting(k, 0x100, due).is_none()).count();
+        assert_eq!(walked as u32, Retry::MOST_PER_SECOND);
+        // The others reuse their box, and walk in the next second.
+        assert!(r.waiting(9, 0x100, due).is_some());
+        assert!(r.waiting(9, 0x100, due + Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn at_most_so_many_models_wait() {
+        let (mut r, t) = (Retry::new(), Instant::now());
+        for key in 0..Retry::MOST_MODELS as u64 + 10 {
+            r.not_yet(key, 0x100, boxes(), t + Duration::from_millis(key));
+        }
+        assert_eq!(r.models.len(), Retry::MOST_MODELS);
+        assert!(r.models.iter().all(|w| w.key >= 10), "the ones due soonest made way");
     }
 }

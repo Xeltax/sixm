@@ -22,5 +22,7 @@
 
 Already playing? You don't need to download anything: FasterMP updates itself.
 
+**⭐ Enjoying FasterMP? [Star it on GitHub](https://github.com/traidy2222/FasterMP)**: stars are how mod lists rank projects, so it helps new players find us.
+
 ---
 
