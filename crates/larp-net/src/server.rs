@@ -170,6 +170,28 @@ impl Default for Limit {
 /// What the server's resources are told (`sixm-server` runs them). Called
 /// on the network's tasks: hand the work off, don't block.
 pub trait Scripts: Send + Sync {
+    /// `who` is joining: their key is proven, they are not let in yet. Answer
+    /// on `verdict`: `Ok` lets them go on, `Err(why)` refuses them and shows
+    /// them `why`. They wait up to [`CONNECTING_WAIT`]; no answer by then
+    /// refuses them. A `verdict` dropped unanswered lets them go on. The
+    /// server's own checks (bans, whitelist, a full server) come after.
+    /// Each attempt asked about ends in exactly one of
+    /// [`Scripts::joined_after`] (with `who.attempt`) or
+    /// [`Scripts::connect_ended`].
+    fn connecting(&self, who: Joining, verdict: tokio::sync::oneshot::Sender<Result<(), String>>) {
+        let _ = (who, verdict.send(Ok(())));
+    }
+    /// Player `player` is in (after their welcome). `attempt` is the
+    /// [`Joining::attempt`] the scripts were asked about, if they were.
+    fn joined_after(&self, player: &PlayerInfo, attempt: Option<u32>) {
+        let _ = attempt;
+        self.joined(player);
+    }
+    /// Attempt `attempt` ([`Joining::attempt`]) ended without the player
+    /// coming in: refused (by the scripts or a later check), or they left.
+    fn connect_ended(&self, attempt: u32) {
+        let _ = attempt;
+    }
     /// Player `player` is in (after their welcome).
     fn joined(&self, player: &PlayerInfo);
     /// Player `player` left for good (not a reload, not a takeover).
@@ -243,6 +265,28 @@ pub trait Scripts: Send + Sync {
 
 /// How long an impact waits for the resources' verdict.
 pub const IMPACT_WAIT: Duration = Duration::from_millis(25);
+/// How long a joining player waits for the resources' answer
+/// ([`Scripts::connecting`]). A joining game gives up 15 s after it began
+/// (`JOIN_WAIT` in the game's server list) and hears nothing from the
+/// server meanwhile, so the answer must come well within that.
+pub const CONNECTING_WAIT: Duration = Duration::from_secs(8);
+/// The most players waiting for that answer at once; past it, refused.
+pub const CONNECTING_AT_ONCE: usize = 64;
+/// Refused when the resources don't answer within [`CONNECTING_WAIT`].
+pub const CONNECTING_LATE: &str = "the server took too long to let you in";
+
+/// Who is joining, as [`Scripts::connecting`] is told.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Joining {
+    /// This attempt's number, unique while the server runs (never 0).
+    pub attempt: u32,
+    /// The name they will have: their Fluxer name where the server requires one.
+    pub name: String,
+    /// Their proven key, or `None` for a guest (no proven key).
+    pub key: Option<String>,
+    /// Their Fluxer account ID, where the server checked their pass.
+    pub fluxer: Option<String>,
+}
 /// A player gets the states of entities this near (m) them, and of no others
 /// (how often: [`crate::feed`]).
 pub const RELEVANT: f32 = 400.0;
@@ -458,6 +502,9 @@ struct Peer {
     car: Option<(u64, bool, i8, Instant)>,
     /// And which way it faced them (degrees).
     heading: f32,
+    /// Their velocity (m/s) by their last state, their vehicle's in one;
+    /// None before any state.
+    velocity: Option<[f32; 3]>,
     /// The population they were last told of: leader, followers.
     population: Option<(Option<u32>, u32)>,
     /// Nearby source, including this player. None keeps the group policy.
@@ -466,6 +513,9 @@ struct Peer {
     /// What they wear; `None` until they say (a game too old to).
     look: Option<(Vec<u32>, Option<crate::proto::LookVariants>)>,
     receives_looks: bool,
+    /// The weapons they carry; `None` until they say (a game without
+    /// [`crate::world::CARRIED_WEAPONS`] never does).
+    carried: Option<Vec<u32>>,
     /// The copy of the world they are in.
     zone: u32,
     /// Voice frames taken from them in the second that began then.
@@ -905,9 +955,14 @@ struct Hub {
     /// past [`crate::proto::LEGACY_BUNDLE`], within it.
     legacy: BTreeMap<String, Bundle>,
     keyless: BTreeMap<String, Bundle>,
+    needs_large_model_packs: std::collections::BTreeSet<String>,
     streams: Arc<crate::streams::Store>,
     voice_policy: Option<VoicePolicy>,
     scripts: Option<Arc<dyn Scripts>>,
+    /// Players waiting for the scripts' answer ([`Scripts::connecting`]).
+    connecting: usize,
+    /// The last [`Joining::attempt`] given.
+    last_attempt: u32,
     /// The server is stopping: its own close of a connection is no kick.
     stopping: bool,
     grants: BTreeMap<u32, handoff::Grant>,
@@ -1354,8 +1409,8 @@ impl Hub {
         let Some(me) = self.peers.get(&id) else { return false };
         if !me.announced { return false; }
         let modern=me.street_session.is_some();
-        let (old, info, tx, look, receives_looks, mod_bits) =
-            (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits);
+        let (old, info, tx, look, receives_looks, mod_bits, carried) =
+            (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits, me.carried.clone());
         if old == zone {
             return true;
         }
@@ -1430,6 +1485,12 @@ impl Hub {
             }
             if receives_looks && let Some((theirs, variants)) = &p.look {
                 let _ = tx.send(ServerMsg::Look { from: *other, items: theirs.clone(), variants: variants.clone() });
+            }
+            if carries(p.mod_bits) && let Some(mine) = &carried {
+                let _ = p.tx.send(ServerMsg::Carried { from: id, weapons: mine.clone() });
+            }
+            if carries(mod_bits) && let Some(theirs) = &p.carried {
+                let _ = tx.send(ServerMsg::Carried { from: *other, weapons: theirs.clone() });
             }
         }
         for o in self.objects.values().filter(|o| o.owner != id && self.zone_of(o.owner) == zone && (o.street.is_none() || (modern && self.object_relays.contains_key(&o.id)))) {
@@ -1750,6 +1811,29 @@ fn subscribed_passenger(vehicle: Option<u32>, parent: Option<u32>, reported_at: 
 fn owner_driving(h: &Hub, o: &NetObject) -> bool {
     o.kind == ObjectKind::Vehicle && h.peers.get(&o.owner).is_some_and(|p|
         p.driver_hold.is_some_and(|(id,at)| id == o.id && at.elapsed() < Duration::from_secs(2)))
+}
+
+/// A shared object as server resources see it.
+fn object_view(h: &Hub, o: &NetObject) -> ObjectView {
+    let relay = h.object_relays.get(&o.id);
+    let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+    let seated = h.peers.values().filter(|p| p.seat_parent == Some(o.id)
+        && (fresh(p.driver_at) || fresh(p.passenger_at))).count() as u32;
+    let at_wheel = owner_at_wheel(h, o)
+        && !h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(o.id));
+    ObjectView {
+        id: o.id,
+        owner: o.owner,
+        zone: h.zone_of(o.owner),
+        kind: o.kind,
+        model: o.model,
+        pos: o.pos,
+        ambient: ambient(o),
+        parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
+        driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
+        riders: seated + u32::from(at_wheel),
+        quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
+    }
 }
 
 /// Whether a car's owner sits at its wheel by their last state (2 s or
@@ -2369,6 +2453,20 @@ impl Handle {
     /// The weapon in hand (a hash) player `id`'s last state said. None when
     /// there is no such player, none has been said yet, or their game did
     /// not know one. It is their game's word, not checked here.
+    /// Which way player `id` faces (degrees, as their state says) and how
+    /// fast they move (m/s, x, y, z), their vehicle's when in one: their
+    /// game's claim, as of their last state. None before any.
+    pub fn motion(&self, id: u32) -> Option<(f32, [f32; 3])> {
+        let h = hub(&self.hub);
+        let p = h.peers.get(&id)?;
+        p.velocity.map(|v| (p.heading, v))
+    }
+
+    /// How long player `id` has been in, since they were let in.
+    pub fn online(&self, id: u32) -> Option<Duration> {
+        hub(&self.hub).peers.get(&id).map(|p| p.admitted_at.elapsed())
+    }
+
     pub fn weapon(&self, id: u32) -> Option<u64> {
         hub(&self.hub).peers.get(&id).map(|p| p.weapon).filter(|w| *w != 0)
     }
@@ -2668,28 +2766,22 @@ impl Handle {
     /// person) and whether players sit in it. For tidying, not identity.
     pub fn objects(&self) -> Vec<ObjectView> {
         let h = hub(&self.hub);
-        h.objects.values().map(|o| {
-            let relay = h.object_relays.get(&o.id);
-            let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            let seated = h.peers.values().filter(|p| p.seat_parent == Some(o.id)
-                && (fresh(p.driver_at) || fresh(p.passenger_at))).count() as u32;
-            let at_wheel = owner_at_wheel(&h, o)
-                && !h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(o.id));
-            ObjectView {
-                id: o.id,
-                owner: o.owner,
-                zone: h.zone_of(o.owner),
-                kind: o.kind,
-                model: o.model,
-                pos: o.pos,
-                ambient: ambient(o),
-                parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
-                driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
-                riders: seated + u32::from(at_wheel),
-                quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
-            }
-        }).collect()
+        h.objects.values().map(|o| object_view(&h, o)).collect()
     }
+
+    /// The id and kind of every shared object: cheap, for following which
+    /// come and go.
+    pub fn object_kinds(&self) -> Vec<(u32, ObjectKind)> {
+        let h = hub(&self.hub);
+        h.objects.values().map(|o| (o.id, o.kind)).collect()
+    }
+
+    /// One shared object as [`ServerHandle::objects`] gives it, or None.
+    pub fn object(&self, id: u32) -> Option<ObjectView> {
+        let h = hub(&self.hub);
+        h.objects.get(&id).map(|o| object_view(&h, o))
+    }
+
 
     /// Removes a shared object, whoever's it is.
     pub fn remove_object(&self, object: u32) -> bool {
@@ -2764,13 +2856,23 @@ impl Handle {
     /// Resources containing keyed models always supply an unkeyed variant.
     /// The legacy variant, when needed, is also safe without keyed support.
     pub fn start_resource_variants(&self, bundle: Bundle, legacy: Option<Bundle>, keyless: Option<Bundle>) {
+        self.start_resource_for_packs(bundle, legacy, keyless, false);
+    }
+
+    /// Oversized model declarations are atomic: incapable clients get a named
+    /// refusal, never an index whose rejection would also discard the maps.
+    pub fn start_resource_for_packs(&self, bundle: Bundle, legacy: Option<Bundle>, keyless: Option<Bundle>, large: bool) {
         let legacy = legacy.filter(|l| l.name == bundle.name && l.size() <= crate::proto::LEGACY_BUNDLE);
         let name = bundle.name.clone();
         let mut h = hub(&self.hub);
         const BIG: u32 = crate::world::BIG_BUNDLES;
         const KEYED: u32 = crate::world::KEYED_MODELS;
-        let groups = [0, BIG, KEYED, BIG | KEYED];
+        const PACK: u32 = crate::world::LARGE_MODEL_PACKS;
+        let groups = [0, BIG, KEYED, BIG | KEYED, PACK, BIG | PACK, KEYED | PACK, BIG | KEYED | PACK];
         let before = groups.map(|bits| bundle_for(&h, &name, bits).map(|b| b.hash.clone()));
+        let was_large = h.needs_large_model_packs.contains(&name);
+        if large { h.needs_large_model_packs.insert(name.clone()); }
+        else { h.needs_large_model_packs.remove(&name); }
         h.resources.insert(name.clone(), bundle);
         match legacy {
             Some(l) => h.legacy.insert(name.clone(), l),
@@ -2781,10 +2883,16 @@ impl Handle {
             None => h.keyless.remove(&name),
         };
         for p in h.peers.values() {
-            let Some(b) = bundle_for(&h, &name, p.mod_bits) else { continue };
-            let idx = usize::from(p.mod_bits & BIG != 0) + 2 * usize::from(p.mod_bits & KEYED != 0);
-            if before[idx].as_deref() != Some(b.hash.as_str()) {
-                let _ = p.tx.send(ServerMsg::Started { resource: b.reference() });
+            let idx = usize::from(p.mod_bits & BIG != 0) + 2 * usize::from(p.mod_bits & KEYED != 0)
+                + 4 * usize::from(p.mod_bits & PACK != 0);
+            let prior = before[idx].as_deref();
+            if let Some(b) = bundle_for(&h, &name, p.mod_bits) {
+                if prior != Some(b.hash.as_str()) {
+                    let _ = p.tx.send(ServerMsg::Started { resource: b.reference() });
+                }
+            } else if large && p.mod_bits & PACK == 0 {
+                if prior.is_some() { let _ = p.tx.send(ServerMsg::Stopped { name: name.clone() }); }
+                if !was_large { let _ = p.tx.send(ServerMsg::Notice { text: pack_notice(&name) }); }
             }
         }
     }
@@ -2794,6 +2902,7 @@ impl Handle {
         let mut h = hub(&self.hub);
         h.legacy.remove(name);
         h.keyless.remove(name);
+        h.needs_large_model_packs.remove(name);
         let gone = h.resources.remove(name).is_some();
         drop(h);
         if gone {
@@ -2811,8 +2920,15 @@ impl Handle {
     }
 }
 
+fn pack_notice(name: &str) -> String {
+    format!("resource `{name}` needs support for larger model packs; update your client to load it")
+}
+
 /// The files of resource `name` a game with feature bits `bits` runs.
 fn bundle_for<'a>(h: &'a Hub, name: &str, bits: u32) -> Option<&'a Bundle> {
+    if bits & crate::world::LARGE_MODEL_PACKS == 0 && h.needs_large_model_packs.contains(name) {
+        return None;
+    }
     if bits & crate::world::BIG_BUNDLES == 0
         && let Some(l) = h.legacy.get(name)
     {
@@ -2893,6 +3009,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         resources: BTreeMap::new(),
         legacy: BTreeMap::new(),
         keyless: BTreeMap::new(),
+        needs_large_model_packs: Default::default(),
         held: options.held,
         console: options.console,
         discord: options.discord,
@@ -2904,6 +3021,8 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         streams: Arc::default(),
         voice_policy: None,
         scripts: None,
+        connecting: 0,
+        last_attempt: 0,
         stopping: false,
     }));
     let log: Log = Arc::new(log);
@@ -3714,6 +3833,70 @@ fn send_to(shared: &Shared, to: u32, msg: ServerMsg) -> bool {
 
 /// Tells the client why it is turned away and waits (a little) for it to
 /// have read that before closing.
+/// An attempt the scripts were asked about ([`Scripts::connecting`]): they
+/// hear how it ends, [`Attempt::joined`] or, when dropped first,
+/// [`Scripts::connect_ended`].
+struct Attempt {
+    scripts: Arc<dyn Scripts>,
+    number: u32,
+    told: bool,
+}
+
+impl Attempt {
+    fn joined(mut self, player: &PlayerInfo) {
+        self.told = true;
+        self.scripts.joined_after(player, Some(self.number));
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if !self.told {
+            self.scripts.connect_ended(self.number);
+        }
+    }
+}
+
+/// The resources' answer about a joining player ([`Scripts::connecting`]):
+/// `Err(why)` refuses them. A game that goes while it waits is refused too.
+/// `Ok(None)` when there are no scripts to ask.
+async fn ask_scripts(shared: &Shared, conn: &quinn::Connection, mut who: Joining) -> Result<Option<Attempt>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let attempt = {
+        let mut h = hub(shared);
+        let Some(scripts) = h.scripts.clone() else { return Ok(None) };
+        if h.connecting >= CONNECTING_AT_ONCE {
+            return Err("too many players are joining at once: try again in a moment".into());
+        }
+        h.connecting += 1;
+        h.last_attempt = h.last_attempt.wrapping_add(1).max(1);
+        who.attempt = h.last_attempt;
+        drop(h);
+        let attempt = Attempt { scripts: scripts.clone(), number: who.attempt, told: false };
+        scripts.connecting(who, tx);
+        attempt
+    };
+    // Counted out however this ends, also when the join task is dropped.
+    struct Waits<'a>(&'a Shared);
+    impl Drop for Waits<'_> {
+        fn drop(&mut self) {
+            hub(self.0).connecting -= 1;
+        }
+    }
+    let _waits = Waits(shared);
+    let answer = tokio::select! {
+        answer = tokio::time::timeout(CONNECTING_WAIT, rx) => match answer {
+            Ok(Ok(verdict)) => verdict,
+            // Dropped unanswered: nobody objects.
+            Ok(Err(_)) => Ok(()),
+            Err(_) => Err(CONNECTING_LATE.into()),
+        },
+        _ = conn.closed() => Err("left while waiting to join".into()),
+    };
+    // A refusal drops `attempt`: the scripts hear it ended.
+    answer.map(|()| Some(attempt))
+}
+
 async fn refuse_with(conn: &quinn::Connection, send: &mut quinn::SendStream, reason: String) {
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         let _ = write_msg(send, &ServerMsg::Refused { reason: reason.clone() }).await;
@@ -4552,6 +4735,20 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             return Err(Error::Refused(reason));
         }
     };
+    // The resources may refuse them or make them wait (a whitelist, a queue).
+    let joining = Joining {
+        attempt: 0,
+        name: account.as_ref().and_then(|a| fluxer_name(a, |_| false).ok()).unwrap_or_else(|| name.clone()),
+        key: proven.then(|| key.clone()),
+        fluxer: account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id)),
+    };
+    let attempt = match ask_scripts(&shared, &conn, joining).await {
+        Ok(attempt) => attempt,
+        Err(reason) => {
+            refuse_with(&conn, &mut send, reason.clone()).await;
+            return Err(Error::Refused(reason));
+        }
+    };
     let _serving = if let Some(offer) = offer.clone() {
         Some(store.begin(&conn, &mut recv, offer, &key).await?)
     } else { None };
@@ -4626,6 +4823,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let bits = welcome_bits(mod_v1, zone_world.effective_wanted(), h.compact_voice);
         let resources = h.resources.keys().filter_map(|n| bundle_for(&h, n, bits.unwrap_or(0))).map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
+        let pack_notices = if bits.unwrap_or(0) & crate::world::LARGE_MODEL_PACKS == 0 {
+            h.needs_large_model_packs.iter().map(|name| pack_notice(name)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
@@ -4702,11 +4904,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             seat: crate::proto::NO_SEAT,
             car: None,
             heading: 0.0,
+            velocity: None,
             population: None,
             population_source: None,
             population_adjacent: Vec::new(),
             look: None,
             receives_looks,
+            carried: None,
             zone,
             voice_sent: None,
             radio_sent: None,
@@ -4744,11 +4948,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 let _ = tx.send(ServerMsg::Look { from: p.info.id, items: items.clone(), variants: variants.clone() });
             }
         }
+        if carries(bits.unwrap_or(0)) {
+            for p in h.peers.values().filter(|p| p.info.key != key && p.zone == zone) {
+                if let Some(weapons) = &p.carried {
+                    let _ = tx.send(ServerMsg::Carried { from: p.info.id, weapons: weapons.clone() });
+                }
+            }
+        }
         h.sync_things();
         let greeting = if has_chat { h.rules.greeting(&name) } else { None };
-        Ok((id, name, key, count, has_chat, welcome, stale, greeting))
+        Ok((id, name, key, count, has_chat, welcome, stale, greeting, pack_notices))
     })();
-    let (id, name, key, count, has_chat, welcome, stale, greeting) = match admitted {
+    let (id, name, key, count, has_chat, welcome, stale, greeting, pack_notices) = match admitted {
         Ok(join) => join,
         Err(reason) => {
             refuse_with(&conn, &mut send, reason.clone()).await;
@@ -4793,8 +5004,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         h.tell_zone(h.zone_of(id), id, &ServerMsg::Joined { player: me.clone() });
     }
     let scripts = || hub(&shared).scripts.clone();
-    if let Some(s) = scripts() {
-        s.joined(&me);
+    match attempt {
+        Some(attempt) => attempt.joined(&me),
+        None => {
+            if let Some(s) = scripts() {
+                s.joined(&me);
+            }
+        }
     }
 
     let writer = tokio::spawn(async move {
@@ -4802,7 +5018,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // bundle reach this connection first, so it hears server_notice too.
         // Cached chat never asks; keep other messages flowing while we wait.
         // The build warning.
-        let notices: Vec<String> = warning.into_iter().collect();
+        let notices: Vec<String> = warning.into_iter().chain(pack_notices).collect();
         if !notices.is_empty() || greeting.is_some() {
             if has_chat {
                 let until = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -4851,6 +5067,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
     let mut stars = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(250) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
+    let mut carried_sends = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut deaths = Deaths::new();
     // Each resource asked for on this connection: the hash of it, how often.
     let mut answered: std::collections::HashMap<String, (String, u8)> = Default::default();
@@ -4968,7 +5185,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 // The name comes back cut: in full, a long one would be queued
                                 // whole for every ask.
                                 let shown: String = name.chars().take(64).collect();
-                                send_to(&shared, id, ServerMsg::Notice { text: format!("no resource `{shown}` here") });
+                                let needs_update = bits & crate::world::LARGE_MODEL_PACKS == 0
+                                    && hub(&shared).needs_large_model_packs.contains(&name);
+                                let text = if needs_update { pack_notice(&shown) }
+                                    else { format!("no resource `{shown}` here") };
+                                send_to(&shared, id, ServerMsg::Notice { text });
                             }
                         }
                     }
@@ -5083,6 +5304,21 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             if newly_capable && let Some((theirs, variants)) = &p.look {
                                 let _ = tx.send(ServerMsg::Look { from: other, items: theirs.clone(), variants: variants.clone() });
                             }
+                        }
+                    }
+                    ClientMsg::Carried { weapons } => {
+                        if !carried_sends.take() { continue; }
+                        let weapons = crate::proto::carried_list(weapons);
+                        let mut h = hub(&shared);
+                        let Some(me) = h.peers.get_mut(&id) else { continue };
+                        // Only a game that agreed to the feature sends it; a replaced
+                        // connection must not re-publish its old list.
+                        if !carries(me.mod_bits) || me.conn.stable_id() != conn.stable_id() { continue; }
+                        if me.carried.as_ref() == Some(&weapons) { continue; }
+                        me.carried = Some(weapons.clone());
+                        let zone = me.zone;
+                        for p in h.peers.values().filter(|p| p.info.id != id && p.zone == zone && carries(p.mod_bits)) {
+                            let _ = p.tx.send(ServerMsg::Carried { from: id, weapons: weapons.clone() });
                         }
                     }
                     ClientMsg::EnrollStreet{session, request, model,pos,heading} => {
@@ -5561,6 +5797,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             peer.pos=Some(state.pos);
                             peer.weapon=state.weapon;
                             peer.heading=state.heading;
+                            peer.velocity=Some(state.velocity);
                             let before=peer.things_ready;
                             peer.things_ready=things::pose(before,peer.alive);
                             if peer.things.is_some() && before!=peer.things_ready {
@@ -5743,6 +5980,11 @@ fn empty_world_parts_go_only_with_an_empty_world() {
 /// whenever wanted is enabled later or after moving out of a quiet start zone.
 /// Without compact voice it leaves out `COMPACT_VOICE`: wideband games get each
 /// voice frame whole.
+/// A game that agreed to pass carried weapons on.
+fn carries(bits: u32) -> bool {
+    bits & crate::world::CARRIED_WEAPONS != 0
+}
+
 fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
     let bits = crate::world::accepted(offered)?;
     let bits = if wanted || bits & crate::world::WANTED != 0 {
@@ -5847,6 +6089,8 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::VOICE_EFFECTS
                 | crate::world::BIG_BUNDLES
                 | crate::world::KEYED_MODELS
+                | crate::world::LARGE_MODEL_PACKS
+                | crate::world::CARRIED_WEAPONS
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));

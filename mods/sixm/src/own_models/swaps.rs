@@ -454,6 +454,11 @@ impl Lazy {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(super) fn staged_uv(&self, key: u64) -> Option<[f32; 2]> {
+        let h = self.halves.iter().find(|h| h.slot.as_ref().is_some_and(|(k, _)| *k == key))?;
+        h.part.corners.first()?.uv
+    }
     pub(super) fn disable(&self) {
         self.off.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -775,6 +780,7 @@ mod tests {
                     position,
                     normal: [0., 0., 1.],
                     rgba: [0; 4],
+                    uv: None,
                 })
                 .to_vec(),
             triangles: vec![[0, 1, 2]],
