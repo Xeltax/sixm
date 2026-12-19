@@ -2509,14 +2509,18 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
             crate::map_icons::tick(m);
-            let mut race_marks = s.race_marks.clone();
+            let race_on = rt.running.contains_key(crate::race::RESOURCE);
+            let mut race_marks = if race_on { s.race_marks.clone() } else { Vec::new() };
             crate::map_icons::resolve(crate::race::RESOURCE, &mut race_marks);
-            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &race_marks);
             let mut by_resource = s.map_marks.clone();
             for (owner, marks) in &mut by_resource {
                 crate::map_icons::resolve(owner, marks);
             }
-            let mine = crate::race::merged(&by_resource);
+            let mut mine = crate::race::merged(&by_resource);
+            // One count of the map's Personal list for all who put blips in it.
+            let companions = rt.player_blips.shown() + crate::fivem::companion_blips();
+            crate::race::share_rows(companions, &mut race_marks, &mut mine);
+            rt.race_marks.tick(m, race_on, &race_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.map_numbers.tick(m, &s.map_numbers);
             if !std::mem::replace(&mut rt.looks_adopted, true) {
