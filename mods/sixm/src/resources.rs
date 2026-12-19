@@ -2867,8 +2867,13 @@ impl Runtime {
                     self.fire_all(m, "player_data", &[Json::from(id), Json::from(key), value]);
                 }
             }
-            // The server's own: props on players, made by `held`.
-            Event::Script { name, args } if name == crate::attached::EVENT => crate::attached::apply(&args),
+            // The server's own: props on players, made by `held`. Only when
+            // this connection negotiated them; else it's any resource's event.
+            Event::Script { name, args }
+                if crate::attached::ours(&name, client.map(|c| c.with_view(|v| v.mod_bits))) =>
+            {
+                crate::attached::apply(&args)
+            }
             Event::Script { name, args } if name == "moderation:move" => {
                 if self.running.contains_key("moderation") { self.movement(args); }
             }

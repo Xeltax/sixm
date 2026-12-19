@@ -9,7 +9,8 @@ use std::sync::Mutex;
 
 use serde_json::Value as Json;
 
-/// The server's event; resources never hear it.
+/// The server's event; resources never hear it from a server that offered
+/// props (see [`ours`]).
 pub const EVENT: &str = "sixm:attach";
 /// Most kept: the server keeps fewer; this only bounds a wrong server.
 const MOST: usize = 4096;
@@ -63,6 +64,16 @@ fn read(args: &[Json]) -> Option<(u64, Option<Hung>)> {
     }
 }
 
+/// Whether event `name` is the server's [`EVENT`] for this game: only on a
+/// connection that negotiated [`ATTACHED_PROPS`] (`mod_bits`, `None` when
+/// not connected). Elsewhere, as with an older server, the name is an
+/// ordinary event for resources.
+///
+/// [`ATTACHED_PROPS`]: larp_net::world::ATTACHED_PROPS
+pub fn ours(name: &str, mod_bits: Option<u32>) -> bool {
+    name == EVENT && mod_bits.is_some_and(|b| b & larp_net::world::ATTACHED_PROPS != 0)
+}
+
 /// Takes one [`EVENT`] from the server.
 pub fn apply(args: &[Json]) {
     let Some((id, hung)) = read(args) else { return };
@@ -96,6 +107,17 @@ pub fn clear() {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_session_with_props_takes_the_event() {
+        use larp_net::world::ATTACHED_PROPS;
+        assert!(ours(EVENT, Some(ATTACHED_PROPS | 1)));
+        // An older server: the name is any resource's event.
+        assert!(!ours(EVENT, Some(!ATTACHED_PROPS)));
+        assert!(!ours(EVENT, Some(0)));
+        assert!(!ours(EVENT, None));
+        assert!(!ours("sixm:other", Some(ATTACHED_PROPS)));
+    }
 
     #[test]
     fn reads_what_the_server_sends() {
