@@ -182,6 +182,9 @@ pub struct View {
     pub look_variants: HashMap<u32, crate::proto::LookVariants>,
     /// Arrival time for rejecting an outfit cached before a model change.
     pub look_received: HashMap<u32, Instant>,
+    /// What each player carries, stowed or in hand (32-bit weapon hashes),
+    /// once they have said ([`crate::world::CARRIED_WEAPONS`]).
+    pub carried: HashMap<u32, Vec<u32>>,
     /// The server's world as last sent, and when it came ([`View::world_now`]).
     pub world: Option<(World, Instant)>,
     /// One-way transit correction applied to the weather anchor.
@@ -269,6 +272,7 @@ impl View {
         self.looks.remove(&id);
         self.look_variants.remove(&id);
         self.look_received.remove(&id);
+        self.carried.remove(&id);
         self.player_rtt.remove(&id);
         self.rtts.remove(&id);
         self.voice.retain(|frame| frame.0 != id);
@@ -583,6 +587,11 @@ pub static OFFER_STATION_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomi
 /// then offers them none to download.
 pub static OFFER_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Whether the next connection offers gestures ([`crate::world::GESTURES`] and
+/// [`crate::world::GESTURE_READY`]). A client that can't play them clears it, so
+/// other players' invites to it are not left waiting.
+pub static OFFER_GESTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Client {
     /// Starts connecting to `addr` as `name` with `identity`; returns at
     /// once (see [`Client::view`] and [`Client::events`]).
@@ -612,6 +621,11 @@ impl Client {
         Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE | crate::world::KEYED_MODELS)
     }
 
+    /// M15b75: as [`Client::connect_build`], and takes the server's sounds (no textures), at most `most` bytes, kept in `cache`.
+    pub fn connect_sounds(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, cache: std::path::PathBuf, most: u64) -> Result<Client, Error> {
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, false, Some(crate::streams::Downloads::sounds(cache, most)), crate::world::GRAPPLE | crate::world::KEYED_MODELS)
+    }
+
     /// As [`Client::connect_streaming`], for the game that captures and plays
     /// the held player's pose. Other callers, including the bridge, leave it off.
     pub fn connect_game(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
@@ -638,6 +652,12 @@ impl Client {
                 0
             } else {
                 crate::world::STREAM_SOUNDS
+            };
+        let withheld = withheld
+            | if OFFER_GESTURES.load(std::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                crate::world::GESTURES | crate::world::GESTURE_READY
             };
         Self::connect_by(
             addr,
@@ -1161,6 +1181,17 @@ impl Client {
     /// Our player started a melee attack (at player `target`).
     pub fn melee(&self, target: Option<u32>) {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Melee { target }));
+    }
+
+    /// The weapons our player carries now, stowed or in hand. False when the
+    /// server didn't agree to [`crate::world::CARRIED_WEAPONS`]: nothing is sent.
+    pub fn carried(&self, weapons: Vec<u32>) -> bool {
+        if lock(&self.view).mod_bits & crate::world::CARRIED_WEAPONS == 0 {
+            return false;
+        }
+        let weapons = crate::proto::carried_list(weapons);
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Carried { weapons }));
+        true
     }
 
     /// What our player wears.
@@ -1748,6 +1779,12 @@ async fn run(
                     }
                     v.looks.insert(from, items);
                     v.look_received.insert(from, Instant::now());
+                }
+                Some(ServerMsg::Carried { from, weapons }) => {
+                    let mut v = lock(&view);
+                    if v.mod_bits & crate::world::CARRIED_WEAPONS != 0 {
+                        v.carried.insert(from, crate::proto::carried_list(weapons));
+                    }
                 }
                 Some(ServerMsg::Gesture { from, token, notice }) => {
                     let v = lock(&view);
