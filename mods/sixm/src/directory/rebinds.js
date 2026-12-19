@@ -78,7 +78,7 @@ function general(){
   $('genOnline').setAttribute('aria-pressed',String(!story));$('genStory').setAttribute('aria-pressed',String(story));
   $('genModeAsk').hidden=askMode==null||askMode===!!g.story;
   $('genUpdates').checked=!!g.updates;
-  $('genBuild').textContent='Build '+g.build+(g.updateNote?' · '+g.updateNote:'');
+  $('genBuild').textContent=(g.testBuild?g.testBuild+' · on build ':'Build ')+g.build+(g.updateNote?' · '+g.updateNote:'');
   $('wheelOpen').disabled=pending||!g.classic;$('playersRow').hidden=!g.onServer;$('playersOpen').disabled=pending||!g.classic;
   if(!g.classic)$('wheelOpen').title='The classic menu can’t show in this game.';
   buttons();

@@ -117,6 +117,10 @@ mod tests {
         assert!(!ours(EVENT, Some(0)));
         assert!(!ours(EVENT, None));
         assert!(!ours("sixm:other", Some(ATTACHED_PROPS)));
+        // A server from before props, with every other feature (large model packs
+        // too, the bit this one first sat on): a resource's `sixm:attach` stays its own.
+        use larp_net::world::LARGE_MODEL_PACKS;
+        assert!(!ours(EVENT, Some(LARGE_MODEL_PACKS | 1)));
     }
 
     #[test]

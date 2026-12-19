@@ -14,6 +14,8 @@
 //!
 //! `mod sixm help` lists the commands.
 
+static MAP_ICON_HOST_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,11 @@ mod ghost_cars;
 mod game_phone;
 mod phone_held;
 mod game_picture;
+mod map_digits;
+mod map_numbers;
+mod map_zoom;
+mod bc7;
+mod map_icons;
 mod game_text;
 mod browse;
 mod combat;
@@ -149,6 +156,7 @@ mod voice {
 }
 mod stats;
 mod low_fps;
+mod tailor;
 mod takeoff;
 mod things;
 mod held;
@@ -216,9 +224,16 @@ mod game_notice;
 mod unload_release;
 mod leftovers;
 
+/// The host may retry unloading when the game has accepted all texture restores.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_mod_can_unload() -> bool {
+    map_icons::can_unload()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_mod_main(api: &'static larp_mod_api::Api) {
     let provider = api.log as *const ();
+    MAP_ICON_HOST_SUPPORTED.store(map_icons::host_supported(provider), std::sync::atomic::Ordering::Release);
     story::host(api);
     let api = native_task_order::wrap(api);
     if let Some(m) = Mod::new(api, "sixm") {
@@ -525,6 +540,7 @@ fn main(m: Mod, provider: *const ()) {
     m.on_unload(game_picture::unhook);
     m.on_unload(game_phone::unhook);
     m.on_unload(game_text::stop);
+    m.on_unload(map_zoom::stop);
     let replier = m.clone();
     m.on_command("sixm", move |line| {
         let answer = command(&replier, line).unwrap_or_else(|e| format!("error: {e}"));

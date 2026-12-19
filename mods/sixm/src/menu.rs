@@ -707,6 +707,7 @@ fn general_model(m: &Mod) -> serde_json::Value {
         "discordServers": crate::discord::server_preferences(),
         "updates": crate::update::enabled(m),
         "build": crate::update::BUILD,
+        "testBuild": crate::update::test_label(),
         "updateNote": crate::update::said(),
         "nameplates": crate::nameplates::shown(),
         "chatFilter": crate::chat_filter::on(),
